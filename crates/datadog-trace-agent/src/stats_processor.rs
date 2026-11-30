@@ -166,6 +166,7 @@ mod tests {
             agent_stats_computation_enabled,
             error_sampler: datadog_agent_trace_sampler::ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
+            agent_stats_git_commit_sha_enabled: false,
         }
     }
 
