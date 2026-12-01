@@ -6,7 +6,6 @@ use crate::api_key::ApiKeyFactory;
 use crate::datadog::{DdApi, MetricsIntakeUrlPrefix, RetryStrategy};
 use reqwest::{Client, Response, StatusCode};
 use std::sync::Arc;
-use tokio::sync::OnceCell;
 use tracing::{debug, error};
 use zstd::zstd_safe::CompressionLevel;
 
@@ -18,7 +17,6 @@ pub struct Flusher {
     client: Client,
     retry_strategy: RetryStrategy,
     aggregator_handle: AggregatorHandle,
-    dd_api: OnceCell<Option<DdApi>>,
     compression_level: CompressionLevel,
 }
 
@@ -40,29 +38,25 @@ impl Flusher {
             retry_strategy: config.retry_strategy,
             aggregator_handle: config.aggregator_handle,
             compression_level: config.compression_level,
-            dd_api: OnceCell::new(),
         }
     }
 
-    async fn get_dd_api(&self) -> &Option<DdApi> {
-        self.dd_api
-            .get_or_init(|| async {
-                let api_key = self.api_key_factory.get_api_key().await;
-                match api_key {
-                    Some(api_key) => Some(DdApi::new(
-                        api_key.to_string(),
-                        self.metrics_intake_url_prefix.clone(),
-                        self.client.clone(),
-                        self.retry_strategy.clone(),
-                        self.compression_level,
-                    )),
-                    None => {
-                        error!("Failed to create dd_api: failed to get API key");
-                        None
-                    }
-                }
-            })
-            .await
+    /// Builds a `DdApi` with the current API key. Not cached, so a key reloaded by the
+    /// `ApiKeyFactory` is used on the next flush.
+    async fn get_dd_api(&self) -> Option<DdApi> {
+        match self.api_key_factory.get_api_key().await {
+            Some(api_key) => Some(DdApi::new(
+                api_key,
+                self.metrics_intake_url_prefix.clone(),
+                self.client.clone(),
+                self.retry_strategy.clone(),
+                self.compression_level,
+            )),
+            None => {
+                error!("Failed to create dd_api: failed to get API key");
+                None
+            }
+        }
     }
 
     /// Flush metrics from the aggregator
@@ -108,12 +102,9 @@ impl Flusher {
         let series_copy = series.clone();
         let distributions_copy = distributions.clone();
 
-        let dd_api = match self.get_dd_api().await {
-            None => {
-                error!("Failed to flush metrics: failed to create dd_api");
-                return Some((series_copy, distributions_copy));
-            }
-            Some(dd_api) => dd_api,
+        let Some(dd_api) = self.get_dd_api().await else {
+            error!("Failed to flush metrics: failed to create dd_api");
+            return Some((series_copy, distributions_copy));
         };
 
         let dd_api_clone = dd_api.clone();
@@ -391,6 +382,77 @@ mod tests {
 
         // Should attempt to flush and return Some with failed metrics (since we're not mocking the API)
         assert!(result.is_some());
+    }
+
+    /// A rotated API key is used once the `ApiKeyFactory` reload interval has elapsed.
+    #[tokio::test]
+    async fn test_flush_metrics_uses_reloaded_api_key() {
+        use crate::aggregator::Aggregator;
+        use crate::metric::parse;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let mut server = mockito::Server::new_async().await;
+        let reloaded_key_mock = server
+            .mock("POST", "/api/v2/series")
+            .match_header("DD-API-KEY", "key-2")
+            .with_status(202)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let (service, handle) = AggregatorService::new(
+            SortedTags::parse("test:value").expect("failed to parse tags"),
+            CONTEXTS,
+        )
+        .expect("failed to create aggregator service");
+        tokio::spawn(service.run());
+
+        // The resolver returns key-1, then key-2, then key-3, ...
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let api_key_factory = ApiKeyFactory::new_from_resolver(
+            Arc::new(move || {
+                let n = resolutions.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move { Some(format!("key-{n}")) })
+                    as Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+            }),
+            Some(Duration::from_millis(50)),
+        );
+
+        let flusher = Flusher::new(FlusherConfig {
+            api_key_factory: Arc::new(api_key_factory),
+            aggregator_handle: handle,
+            metrics_intake_url_prefix: MetricsIntakeUrlPrefix::new(
+                None,
+                MetricsIntakeUrlPrefixOverride::maybe_new(
+                    None,
+                    Some(DdDdUrl::new(server.url()).expect("failed to create URL")),
+                ),
+            )
+            .expect("failed to create URL"),
+            client: Client::builder().build().expect("failed to build client"),
+            retry_strategy: RetryStrategy::Immediate(1),
+            compression_level: CompressionLevel::try_from(6)
+                .expect("failed to create compression level"),
+        });
+
+        let series = || {
+            let mut aggregator = Aggregator::new(SortedTags::parse("test:value").unwrap(), 1)
+                .expect("failed to create aggregator");
+            aggregator
+                .insert(parse("test:1|c").expect("failed to parse metric"))
+                .expect("failed to insert metric");
+            vec![aggregator.to_series()]
+        };
+
+        // The first flush resolves key-1, which the mock does not accept.
+        flusher.flush_metrics(series(), Vec::new()).await;
+        // Once the interval has elapsed, the next flush resolves and sends key-2.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(flusher.flush_metrics(series(), Vec::new()).await.is_none());
+
+        reloaded_key_mock.assert_async().await;
     }
 
     // ---- should_try_next_batch tests ----
