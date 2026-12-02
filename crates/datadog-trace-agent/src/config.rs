@@ -176,9 +176,6 @@ pub struct Config {
     pub additional_metric_tags_cardinality_limit: Option<usize>,
     /// Whether the agent should compute trace stats
     pub agent_stats_computation_enabled: bool,
-    /// Whether agent-computed stats carry the span's Git commit SHA, which the backend uses as
-    /// `version` when none is set. Off by default.
-    pub agent_stats_git_commit_sha_enabled: bool,
     /// Rate-limited error rescue settings, with the budget parsed from
     /// `DD_APM_ERROR_TPS`. `extra_sample_rate` is fixed at 1.0 and not
     /// configurable. See `parse_error_sampler_config` for the defaults.
@@ -365,9 +362,6 @@ impl Config {
             agent_stats_computation_enabled: env::var("DD_AGENT_STATS_COMPUTATION_ENABLED")
                 .map(|val| val.to_lowercase() == "true")
                 .unwrap_or(true),
-            agent_stats_git_commit_sha_enabled: env::var("DD_AGENT_STATS_GIT_COMMIT_SHA_ENABLED")
-                .map(|val| val.to_lowercase() == "true")
-                .unwrap_or(false),
             error_sampler: parse_error_sampler_config(env::var("DD_APM_ERROR_TPS").ok().as_deref()),
             error_rare_sample_tracer_drop: env::var("DD_APM_FEATURES")
                 .is_ok_and(|raw| error_rare_sample_tracer_drop_enabled(&raw)),
@@ -1031,29 +1025,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn test_agent_stats_git_commit_sha_env() {
-        for (raw, expected) in [(None, false), (Some("true"), true)] {
-            temp_env::with_vars(
-                [
-                    ("DD_API_KEY", Some("_not_a_real_key_")),
-                    ("FUNCTIONS_EXTENSION_VERSION", Some("~4")),
-                    ("FUNCTIONS_WORKER_RUNTIME", Some("dotnet")),
-                    ("WEBSITE_SITE_NAME", Some("my-azure-function")),
-                    ("DD_AGENT_STATS_GIT_COMMIT_SHA_ENABLED", raw),
-                ],
-                || {
-                    let config = config::Config::new().unwrap();
-                    assert_eq!(
-                        config.agent_stats_git_commit_sha_enabled, expected,
-                        "{raw:?}"
-                    );
-                },
-            );
-        }
-    }
-
-    #[test]
     fn test_error_sampler_tps_parsing() {
         for (raw, expected_tps) in [
             (None, 10.0),
@@ -1140,7 +1111,6 @@ pub mod test_helpers {
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
-            agent_stats_git_commit_sha_enabled: false,
         }
     }
 }

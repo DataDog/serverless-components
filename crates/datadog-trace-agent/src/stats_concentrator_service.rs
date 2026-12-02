@@ -167,14 +167,9 @@ impl StatsConcentratorService {
                     // unique metadata and Git commit SHA so that each payload's stats are flushed
                     // with the metadata and SHA from the originating chunk.
                     let config = Arc::clone(&self.config);
-                    let sha = if config.agent_stats_git_commit_sha_enabled {
-                        git_commit_sha(&chunk)
-                    } else {
-                        String::new()
-                    };
                     let concentrator = self
                         .concentrators
-                        .entry((MetadataKey(Arc::clone(&metadata)), sha))
+                        .entry((MetadataKey(Arc::clone(&metadata)), git_commit_sha(&chunk)))
                         .or_insert_with(|| {
                             Self::new_span_concentrator(
                                 config.peer_tags.clone(),
@@ -365,18 +360,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_git_commit_sha_payloads_follow_setting() {
-        for (enabled, expected) in [(true, vec!["", "sha-a", "sha-b"]), (false, vec![""])] {
-            assert_eq!(flush_shas(enabled).await, expected, "enabled={enabled}");
-        }
-    }
-
-    /// Adds chunks with SHAs `sha-a`, `sha-b` and none, then returns the sorted SHAs of the
-    /// flushed payloads.
-    async fn flush_shas(git_commit_sha_enabled: bool) -> Vec<String> {
-        let mut config = create_tcp_test_config(0);
-        config.agent_stats_git_commit_sha_enabled = git_commit_sha_enabled;
-        let (service, handle) = StatsConcentratorService::new(Arc::new(config));
+    async fn test_git_commit_sha_gets_separate_payloads() {
+        let config = Arc::new(create_tcp_test_config(0));
+        let (service, handle) = StatsConcentratorService::new(config);
         tokio::spawn(service.run());
 
         let start = SystemTime::now()
@@ -417,6 +403,6 @@ mod tests {
             .map(|p| p.git_commit_sha)
             .collect();
         shas.sort();
-        shas
+        assert_eq!(shas, vec!["", "sha-a", "sha-b"]);
     }
 }
