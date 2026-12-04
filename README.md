@@ -4,8 +4,8 @@ A collection of libraries and binaries used for instrumenting AWS Lambda Functio
 
 ## Compat inventory runtime metadata
 
-With `DD_SERVERLESS_COMPAT_METADATA_ENABLED=true`, Compat wrappers pass the language
-engine to the child binary using `DD_SERVERLESS_COMPAT_RUNTIME` (for example,
+Inventory reporting is enabled by default on supported platforms. Compat wrappers
+pass the language engine to the child binary using `DD_SERVERLESS_COMPAT_RUNTIME` (for example,
 `python3.13.7`, not the wrapper package version).
 This best-effort hint takes precedence over platform hints for the inventory `runtime`
 field. Missing, empty, or `unknown` hints retain the existing platform-based detection for
