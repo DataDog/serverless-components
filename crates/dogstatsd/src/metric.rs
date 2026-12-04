@@ -267,18 +267,17 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
         return Err(ParseError::Raw(format!("Invalid metric format {input}")));
     }
 
-    // Parse the first value
-    let val = first_value(values)?;
+    let vals = parse_values(values)?;
 
-    // Parse metric type and create value
     // Open question: do we allow dup tags?
     let metric_value = match metric_type {
-        "c" => MetricValue::Count(val),
-        "g" => MetricValue::Gauge(val),
+        "c" => MetricValue::Count(vals.iter().sum()),
+        #[allow(clippy::expect_used)]
+        "g" => MetricValue::Gauge(*vals.last().expect("parse_values returns a value")),
         "d" => {
-            let sketch = &mut DDSketch::default();
-            sketch.insert(val);
-            MetricValue::Distribution(sketch.to_owned())
+            let mut sketch = DDSketch::default();
+            sketch.insert_many(&vals);
+            MetricValue::Distribution(sketch)
         }
         "h" | "s" | "ms" => {
             return Err(ParseError::UnsupportedType(metric_type.to_string()));
@@ -354,14 +353,21 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
     })
 }
 
-fn first_value(values: &str) -> Result<f64, ParseError> {
-    match values.split(':').next() {
-        Some(v) => match v.parse::<f64>() {
-            Ok(v) => Ok(v),
-            Err(e) => Err(ParseError::Raw(format!("Invalid value {e}"))),
-        },
-        None => Err(ParseError::Raw("Missing value".to_string())),
+/// Parses the `:`-separated values of a packet such as `a:1:2:3|c`, skipping empty values
+/// as the Agent does. Returns at least one value.
+fn parse_values(values: &str) -> Result<Vec<f64>, ParseError> {
+    let vals = values
+        .split(':')
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<f64>()
+                .map_err(|e| ParseError::Raw(format!("Invalid value {e}")))
+        })
+        .collect::<Result<Vec<f64>, ParseError>>()?;
+    if vals.is_empty() {
+        return Err(ParseError::Raw("Missing value".to_string()));
     }
+    Ok(vals)
 }
 
 /// Create an ID given a name and tagset.
@@ -397,6 +403,7 @@ pub fn id(name: Ustr, tags: &Option<SortedTags>, timestamp: i64) -> u64 {
 // Types:
 //  * c -- COUNT, allows packed values, summed
 //  * g -- GAUGE, allows packed values, last one wins
+//  * d -- DISTRIBUTION, allows packed values, each inserted into the sketch
 //
 // SAMPLE_RATE ignored for the sake of simplicity.
 
@@ -469,31 +476,10 @@ mod tests {
                 assert!(metric.tags.is_none());
             }
 
-            match mtype.as_str() {
-                "c" => {
-                    if let MetricValue::Count(v) = metric.value {
-                        assert_eq!(v, values.split(':').next().unwrap().parse::<f64>().unwrap());
-                    } else {
-                        panic!("Expected count metric");
-                    }
-                }
-                "g" => {
-                    if let MetricValue::Gauge(v) = metric.value {
-                        assert_eq!(v, values.split(':').next().unwrap().parse::<f64>().unwrap());
-                    } else {
-                        panic!("Expected gauge metric");
-                    }
-                }
-                "d" => {
-                    if let MetricValue::Distribution(d) = metric.value {
-                        assert_eq!(d.min().unwrap(), values.split(':').next().unwrap().parse::<f64>().unwrap());
-                    } else {
-                        panic!("Expected distribution metric");
-                    }
-                }
-                _ => {
-                    panic!("Invalid metric format");
-                }
+            // Values are checked by `parse_packed_values`.
+            match (mtype.as_str(), metric.value) {
+                ("c", MetricValue::Count(_)) | ("g", MetricValue::Gauge(_)) => {}
+                (t, v) => panic!("type {t} parsed as {v:?}"),
             }
         }
 
@@ -931,16 +917,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_multiple_colons_in_value() {
-        // Test metric value with multiple colons (first_value extracts first segment)
-        // Format: name:value1:value2:value3|type
-        let input = "my.metric:5:10:15|c";
-        let metric = parse(input).unwrap();
-        assert_eq!(metric.name.as_str(), "my.metric");
-        if let MetricValue::Count(v) = metric.value {
-            assert_eq!(v, 5.0); // first_value() takes the first value
-        } else {
-            panic!("Expected count metric");
+    fn parse_packed_values() {
+        #[derive(Debug, PartialEq)]
+        enum Parsed {
+            Count(f64),
+            Gauge(f64),
+            // count, min, max and sum, which DDSketch stores exactly
+            Sketch(u32, f64, f64, f64),
+        }
+        let cases = [
+            ("m:5|c", Parsed::Count(5.0)),
+            ("m:5:10:15|c", Parsed::Count(30.0)),
+            ("m:5::10|c", Parsed::Count(15.0)),
+            ("m:5:10:15|g", Parsed::Gauge(15.0)),
+            ("m:7|d", Parsed::Sketch(1, 7.0, 7.0, 7.0)),
+            ("m:1:2:3|d", Parsed::Sketch(3, 1.0, 3.0, 6.0)),
+        ];
+        for (input, expected) in cases {
+            let parsed = match parse(input).unwrap().value {
+                MetricValue::Count(v) => Parsed::Count(v),
+                MetricValue::Gauge(v) => Parsed::Gauge(v),
+                MetricValue::Distribution(d) => Parsed::Sketch(
+                    d.count(),
+                    d.min().unwrap(),
+                    d.max().unwrap(),
+                    d.sum().unwrap(),
+                ),
+            };
+            assert_eq!(parsed, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_packed_values_invalid() {
+        for input in ["m:5:x|c", "m::|c", "m:1:2:abc|d"] {
+            assert!(parse(input).is_err(), "{input}");
         }
     }
 
