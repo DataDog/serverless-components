@@ -88,7 +88,7 @@ pub async fn run_metadata_reporter(
 
 fn is_metadata_enabled(env: &impl QueryEnv) -> bool {
     env.get_var("DD_SERVERLESS_COMPAT_METADATA_ENABLED")
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        .is_none_or(|value| value.eq_ignore_ascii_case("true"))
 }
 
 fn is_supported(env_type: &EnvironmentType) -> bool {
@@ -219,15 +219,15 @@ mod tests {
     use crate::test_env::FakeEnv;
 
     #[test]
-    fn metadata_gate_is_off_by_default() {
-        assert!(!is_metadata_enabled(&FakeEnv::default()));
+    fn metadata_gate_is_on_by_default() {
+        assert!(is_metadata_enabled(&FakeEnv::default()));
     }
 
     #[test]
-    fn legacy_inventory_flag_does_not_enable_metadata() {
-        assert!(!is_metadata_enabled(&FakeEnv::new(&[(
+    fn legacy_inventory_flag_does_not_disable_metadata() {
+        assert!(is_metadata_enabled(&FakeEnv::new(&[(
             "DD_SERVERLESS_COMPAT_INVENTORY_ENABLED",
-            "true",
+            "false",
         )])));
     }
 
@@ -244,6 +244,10 @@ mod tests {
         assert!(!is_metadata_enabled(&FakeEnv::new(&[(
             "DD_SERVERLESS_COMPAT_METADATA_ENABLED",
             "1"
+        ),])));
+        assert!(!is_metadata_enabled(&FakeEnv::new(&[(
+            "DD_SERVERLESS_COMPAT_METADATA_ENABLED",
+            "false"
         ),])));
     }
 
