@@ -75,10 +75,16 @@ impl ApiKeyFactory {
                         // This prevents duplicate loads from multiple threads
                         if self.should_load_api_key().await {
                             let api_key_value = (resolver_fn)().await;
-                            *api_key_state.write().await = ApiKeyState {
-                                api_key: api_key_value.clone(),
-                                last_load_time: Some(Instant::now()),
-                            };
+                            let mut state = api_key_state.write().await;
+                            // If a reload fails (resolver returns None), keep the last good key
+                            // instead of replacing it with None. The first load still stores the
+                            // result, so a failed first load leaves no key.
+                            if api_key_value.is_some() || state.api_key.is_none() {
+                                state.api_key = api_key_value;
+                            }
+                            // Always record the load time: the waiting threads below rely on it,
+                            // and a failed reload is retried after the next reload interval.
+                            state.last_load_time = Some(Instant::now());
                         }
 
                         loading_api_key.store(false, Ordering::Release);
@@ -190,5 +196,42 @@ pub mod tests {
         // Second call - should return "mock-api-key-2" (after reload)
         let second_key = api_key_factory.get_api_key().await;
         assert_eq!(second_key, Some("mock-api-key-2".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_resolver_keeps_last_key_when_reload_fails() {
+        let counter = Arc::new(RwLock::new(0));
+        let counter_clone = counter.clone();
+
+        // First call returns a key, every later call fails.
+        let api_key_factory = Arc::new(ApiKeyFactory::new_from_resolver(
+            Arc::new(move || {
+                let counter = counter_clone.clone();
+                Box::pin(async move {
+                    let mut count = counter.write().await;
+                    *count += 1;
+                    if *count == 1 {
+                        Some("mock-api-key-1".to_string())
+                    } else {
+                        None
+                    }
+                })
+            }),
+            Some(Duration::from_millis(1)),
+        ));
+
+        assert_eq!(
+            api_key_factory.get_api_key().await,
+            Some("mock-api-key-1".to_string())
+        );
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // The reload fails, so the last good key is kept.
+        assert_eq!(
+            api_key_factory.get_api_key().await,
+            Some("mock-api-key-1".to_string())
+        );
+        assert_eq!(*counter.read().await, 2, "the reload should have run");
     }
 }
