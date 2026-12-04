@@ -8,20 +8,19 @@
 //! namespacing, and forwards them to an aggregator for batching and shipping to Datadog.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::aggregator::AggregatorHandle;
-use crate::errors::ParseError::UnsupportedType;
+use crate::errors::ParseError;
 use crate::metric::{Metric, id, parse};
 use socket2::{Domain, Protocol, Socket, Type};
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 // Windows-specific imports
 #[cfg(all(windows, feature = "windows-pipes"))]
 use {
-    std::sync::Arc,
-    tokio::io::AsyncReadExt,
-    tokio::net::windows::named_pipe::ServerOptions,
-    tracing::{info, warn},
+    std::sync::Arc, tokio::io::AsyncReadExt, tokio::net::windows::named_pipe::ServerOptions,
+    tracing::info,
 };
 
 // Default buffer size for receiving DogStatsD packets (one read call).
@@ -613,6 +612,86 @@ fn prepend_namespace(namespace: &str, metric: &mut Metric) {
     metric.id = id(metric.name, &metric.tags, metric.timestamp);
 }
 
+/// Kinds of DogStatsD message that this server receives but does not support.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dropped {
+    Histogram,
+    Timing,
+    Set,
+    ServiceCheck,
+    Event,
+}
+
+impl Dropped {
+    const COUNT: usize = 5;
+
+    fn name(self) -> &'static str {
+        match self {
+            Dropped::Histogram => "histogram (|h)",
+            Dropped::Timing => "timing (|ms)",
+            Dropped::Set => "set (|s)",
+            Dropped::ServiceCheck => "service check",
+            Dropped::Event => "event",
+        }
+    }
+}
+
+/// Why a message is not sent to the aggregator.
+#[derive(Debug, PartialEq)]
+enum Rejected {
+    Dropped(Dropped),
+    Invalid(ParseError),
+}
+
+/// Parses one message, or says why it is not a metric this server sends.
+fn classify(m: &str) -> Result<Metric, Rejected> {
+    if m.starts_with("_sc|") {
+        return Err(Rejected::Dropped(Dropped::ServiceCheck));
+    }
+    if m.starts_with("_e{") {
+        return Err(Rejected::Dropped(Dropped::Event));
+    }
+    parse(m).map_err(|e| match &e {
+        ParseError::UnsupportedType(t) => match t.as_str() {
+            "h" => Rejected::Dropped(Dropped::Histogram),
+            "ms" => Rejected::Dropped(Dropped::Timing),
+            "s" => Rejected::Dropped(Dropped::Set),
+            _ => Rejected::Invalid(e),
+        },
+        ParseError::Raw(_) => Rejected::Invalid(e),
+    })
+}
+
+/// Records which kinds of dropped message were already logged as a warning.
+struct DropWarnings([AtomicBool; Dropped::COUNT]);
+
+impl DropWarnings {
+    const fn new() -> Self {
+        DropWarnings([const { AtomicBool::new(false) }; Dropped::COUNT])
+    }
+
+    /// Returns true only the first time a kind is dropped.
+    fn first(&self, kind: Dropped) -> bool {
+        !self.0[kind as usize].swap(true, Ordering::Relaxed)
+    }
+}
+
+static DROP_WARNINGS: DropWarnings = DropWarnings::new();
+
+/// Logs a dropped message: a warning the first time its kind arrives, then at debug level,
+/// because tracers send unsupported types such as timings often.
+fn log_dropped(kind: Dropped, m: &str) {
+    if DROP_WARNINGS.first(kind) {
+        warn!(
+            "DogStatsD does not support {} messages and drops them. Later ones are logged at debug level. Message: {}",
+            kind.name(),
+            m
+        );
+    } else {
+        debug!("DogStatsD dropped a {} message: {}", kind.name(), m);
+    }
+}
+
 /// Parses metric strings, applies optional namespace, and sends them to the aggregator.
 fn insert_metrics<'a, I>(msg: I, aggregator: &AggregatorHandle, namespace: Option<&str>)
 where
@@ -621,24 +700,21 @@ where
     let all_valid_metrics: Vec<Metric> = msg
         .filter(|m| {
             !m.is_empty()
-                && !m.starts_with("_sc|")
-                && !m.starts_with("_e{")
                 // todo(serverless): remove this hack, and create a blocklist for metrics
                 // or another mechanism for this.
                 //
                 // avoid metric duplication with lambda layer
                 && !m.starts_with("aws.lambda.enhanced.invocations")
-        }) // exclude empty messages, service checks, and events
+        })
         .map(|m| m.replace('\n', ""))
-        .filter_map(|m| match parse(m.as_str()) {
+        .filter_map(|m| match classify(m.as_str()) {
             Ok(metric) => Some(metric),
-            Err(e) => {
-                // unsupported type is quite common with dd_trace metrics. Avoid perf issue and
-                // log spam in that case
-                match e {
-                    UnsupportedType(_) => debug!("Unsupported metric type: {}. {}", m, e),
-                    _ => error!("Failed to parse metric {}: {}", m, e),
-                }
+            Err(Rejected::Dropped(kind)) => {
+                log_dropped(kind, &m);
+                None
+            }
+            Err(Rejected::Invalid(e)) => {
+                error!("Failed to parse metric {}: {}", m, e);
                 None
             }
         })
@@ -1004,6 +1080,36 @@ mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+
+    #[test]
+    fn test_classify_dropped() {
+        let cases = [
+            ("m:1|c", None),
+            ("m:1|h", Some(Dropped::Histogram)),
+            ("m:0.5|ms|#env:dev", Some(Dropped::Timing)),
+            ("users:alice|s", Some(Dropped::Set)),
+            ("_sc|servicecheck|0", Some(Dropped::ServiceCheck)),
+            ("_e{5,10}:event|test event", Some(Dropped::Event)),
+        ];
+        for (m, expected) in cases {
+            let dropped = match classify(m) {
+                Err(Rejected::Dropped(kind)) => Some(kind),
+                Ok(_) => None,
+                Err(Rejected::Invalid(e)) => panic!("{m}: {e}"),
+            };
+            assert_eq!(dropped, expected, "{m}");
+        }
+        assert!(matches!(classify("m:x|c"), Err(Rejected::Invalid(_))));
+        assert!(matches!(classify("m:1|q"), Err(Rejected::Invalid(_))));
+    }
+
+    #[test]
+    fn test_drop_warnings_once_per_kind() {
+        let warnings = DropWarnings::new();
+        assert!(warnings.first(Dropped::Timing));
+        assert!(!warnings.first(Dropped::Timing));
+        assert!(warnings.first(Dropped::Event));
+    }
 
     #[tokio::test]
     async fn test_dogstatsd_multi_distribution() {
