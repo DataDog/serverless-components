@@ -267,6 +267,11 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
         return Err(ParseError::Raw(format!("Invalid metric format {input}")));
     }
 
+    // Checked before the value, which is not a number for sets.
+    if matches!(metric_type, "h" | "s" | "ms") {
+        return Err(ParseError::UnsupportedType(metric_type.to_string()));
+    }
+
     // Parse the first value
     let val = first_value(values)?;
 
@@ -279,9 +284,6 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
             let sketch = &mut DDSketch::default();
             sketch.insert(val);
             MetricValue::Distribution(sketch.to_owned())
-        }
-        "h" | "s" | "ms" => {
-            return Err(ParseError::UnsupportedType(metric_type.to_string()));
         }
         _ => {
             return Err(ParseError::Raw(format!(
