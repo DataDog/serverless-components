@@ -267,8 +267,7 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
         return Err(ParseError::Raw(format!("Invalid metric format {input}")));
     }
 
-    let vals = parse_values(values)?;
-
+    // Checked before the values, which are not numbers for sets.
     match metric_type {
         "c" | "g" | "d" => {}
         "h" | "s" | "ms" => {
@@ -280,6 +279,7 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
             )));
         }
     };
+    let vals = parse_values(values)?;
 
     // Get current time once for use as fallback
     #[allow(clippy::expect_used)]
