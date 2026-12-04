@@ -267,13 +267,15 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
         return Err(ParseError::Raw(format!("Invalid metric format {input}")));
     }
 
+    // Checked before the values, which are not numbers for sets.
+    if matches!(metric_type, "h" | "s" | "ms") {
+        return Err(ParseError::UnsupportedType(metric_type.to_string()));
+    }
+
     let vals = parse_values(values)?;
 
     match metric_type {
         "c" | "g" | "d" => {}
-        "h" | "s" | "ms" => {
-            return Err(ParseError::UnsupportedType(metric_type.to_string()));
-        }
         _ => {
             return Err(ParseError::Raw(format!(
                 "Invalid metric type: {metric_type}"
