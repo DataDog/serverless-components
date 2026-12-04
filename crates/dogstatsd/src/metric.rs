@@ -3,7 +3,7 @@
 
 use crate::errors::ParseError;
 use crate::{constants, datadog};
-use ddsketch_agent::DDSketch;
+use ddsketch::DDSketch;
 use fnv::FnvHasher;
 use protobuf::Chars;
 use std::hash::{Hash, Hasher};
@@ -923,7 +923,7 @@ mod tests {
             Count(f64),
             Gauge(f64),
             // count, min, max and sum, which DDSketch stores exactly
-            Sketch(u32, f64, f64, f64),
+            Sketch(u64, f64, f64, f64),
         }
         let cases = [
             ("m:5|c", Parsed::Count(5.0)),

@@ -11,7 +11,7 @@ use crate::errors;
 use crate::metric::{self, Metric, MetricValue, SortedTags};
 
 use datadog_protos::metrics::{Dogsketch, Metadata, Sketch, SketchPayload};
-use ddsketch_agent::DDSketch;
+use ddsketch::DDSketch;
 use hashbrown::hash_table;
 use protobuf::{Message, MessageField, SpecialFields};
 use tracing::{error, warn};
@@ -264,11 +264,11 @@ fn build_sketch(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<Sketch> 
     let mut sketch = Sketch::default();
     sketch.set_dogsketches(vec![dogsketch]);
     let name = entry.name.to_string();
-    sketch.set_metric(name.clone().into());
+    sketch.set_metric(name.clone());
     if let Some(tags) = entry.tags.clone() {
         base_tag_vec.extend(&tags);
     }
-    sketch.set_tags(base_tag_vec.to_chars());
+    sketch.set_tags(base_tag_vec.to_strings());
 
     if let Some(origin) = entry.find_origin(base_tag_vec) {
         sketch.set_metadata(Metadata {
