@@ -6,10 +6,28 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use std::{future::Future, pin::Pin};
 use tokio::sync::RwLock;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub type ApiKeyResolverFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<String>> + Send>> + Send + Sync>;
+
+/// Why a resolver could not return an API key. The message is written to the logs, so it must not
+/// contain the key or any other secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeyResolveError {
+    /// The failure may go away on its own (timeout, throttling, 5xx). The factory keeps using the
+    /// last key it loaded.
+    Transient(String),
+    /// The failure will not go away until someone changes something (secret deleted, access
+    /// removed, empty secret). The factory stops using the last key it loaded.
+    Permanent(String),
+}
+
+pub type FallibleApiKeyResolverFn = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, ApiKeyResolveError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[derive(Default)]
 pub struct ApiKeyState {
@@ -20,7 +38,7 @@ pub struct ApiKeyState {
 pub enum ApiKeyFactory {
     Static(String),
     Dynamic {
-        resolver_fn: ApiKeyResolverFn,
+        resolver_fn: FallibleApiKeyResolverFn,
         // How often to reload the api key. If None, the api key will only be loaded once.
         // Reload checks only happen on reads of the api key.
         reload_interval: Option<Duration>,
@@ -37,8 +55,28 @@ impl ApiKeyFactory {
     }
 
     /// Create a new `ApiKeyFactory` with a dynamic API key resolver function.
+    ///
+    /// A `None` from the resolver is treated as a transient failure.
     pub fn new_from_resolver(
         resolver_fn: ApiKeyResolverFn,
+        reload_interval: Option<Duration>,
+    ) -> Self {
+        Self::new_from_fallible_resolver(
+            Arc::new(move || {
+                let resolve = resolver_fn();
+                Box::pin(async move {
+                    resolve.await.ok_or_else(|| {
+                        ApiKeyResolveError::Transient("the resolver returned no API key".into())
+                    })
+                })
+            }),
+            reload_interval,
+        )
+    }
+
+    /// Create a new `ApiKeyFactory` with a resolver that says why it could not load the key.
+    pub fn new_from_fallible_resolver(
+        resolver_fn: FallibleApiKeyResolverFn,
         reload_interval: Option<Duration>,
     ) -> Self {
         if let Some(reload_interval) = reload_interval {
@@ -74,16 +112,38 @@ impl ApiKeyFactory {
                         // Double-check: verify load is still needed after acquiring lock
                         // This prevents duplicate loads from multiple threads
                         if self.should_load_api_key().await {
-                            let api_key_value = (resolver_fn)().await;
+                            let result = (resolver_fn)().await;
                             let mut state = api_key_state.write().await;
-                            // If a reload fails (resolver returns None), keep the last good key
-                            // instead of replacing it with None. The first load still stores the
-                            // result, so a failed first load leaves no key.
-                            if api_key_value.is_some() || state.api_key.is_none() {
-                                state.api_key = api_key_value;
+                            match result {
+                                // The reload worked: use the new key.
+                                Ok(api_key) => state.api_key = Some(api_key),
+                                // The failure may pass (timeout, throttling): keep sending with
+                                // the key we already have.
+                                Err(ApiKeyResolveError::Transient(reason)) => {
+                                    if state.api_key.is_some() {
+                                        warn!(
+                                            "API key reload failed, keeping the previous key: {reason}"
+                                        );
+                                    } else {
+                                        warn!("API key load failed: {reason}");
+                                    }
+                                }
+                                // The failure will not pass on its own (secret deleted, access
+                                // removed): stop using the old key.
+                                Err(ApiKeyResolveError::Permanent(reason)) => {
+                                    if state.api_key.is_some() {
+                                        warn!(
+                                            "API key reload failed permanently, dropping the previous key: {reason}"
+                                        );
+                                    } else {
+                                        warn!("API key load failed permanently: {reason}");
+                                    }
+                                    state.api_key = None;
+                                }
                             }
-                            // Always record the load time: the waiting threads below rely on it,
-                            // and a failed reload is retried after the next reload interval.
+                            // Record the attempt even when it failed. Threads waiting for the
+                            // first load stop waiting once this is set, and the next attempt
+                            // happens after the reload interval.
                             state.last_load_time = Some(Instant::now());
                         }
 
@@ -200,38 +260,68 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_resolver_keeps_last_key_when_reload_fails() {
-        let counter = Arc::new(RwLock::new(0));
-        let counter_clone = counter.clone();
-
-        // First call returns a key, every later call fails.
-        let api_key_factory = Arc::new(ApiKeyFactory::new_from_resolver(
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        // The first call returns a key, every later call fails.
+        let factory = ApiKeyFactory::new_from_resolver(
             Arc::new(move || {
-                let counter = counter_clone.clone();
-                Box::pin(async move {
-                    let mut count = counter.write().await;
-                    *count += 1;
-                    if *count == 1 {
-                        Some("mock-api-key-1".to_string())
-                    } else {
-                        None
-                    }
-                })
+                let first = calls_clone.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move { first.then(|| "key-1".to_string()) })
             }),
             Some(Duration::from_millis(1)),
-        ));
-
-        assert_eq!(
-            api_key_factory.get_api_key().await,
-            Some("mock-api-key-1".to_string())
         );
 
+        assert_eq!(factory.get_api_key().await, Some("key-1".to_string()));
         tokio::time::sleep(Duration::from_millis(5)).await;
-
-        // The reload fails, so the last good key is kept.
+        assert_eq!(factory.get_api_key().await, Some("key-1".to_string()));
         assert_eq!(
-            api_key_factory.get_api_key().await,
-            Some("mock-api-key-1".to_string())
+            calls.load(Ordering::SeqCst),
+            2,
+            "the reload should have run"
         );
-        assert_eq!(*counter.read().await, 2, "the reload should have run");
+    }
+
+    /// Gives the results to a factory one reload at a time and returns the key after each one.
+    async fn keys_after_each_reload(
+        results: Vec<Result<&'static str, ApiKeyResolveError>>,
+    ) -> Vec<Option<String>> {
+        let count = results.len();
+        let results = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            results,
+        )));
+        let factory = ApiKeyFactory::new_from_fallible_resolver(
+            Arc::new(move || {
+                let result = results.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { result.map(String::from) })
+            }),
+            Some(Duration::from_millis(1)),
+        );
+
+        let mut keys = Vec::new();
+        for _ in 0..count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            keys.push(factory.get_api_key().await);
+        }
+        keys
+    }
+
+    fn key(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[tokio::test]
+    async fn test_transient_failures_keep_the_key() {
+        let transient = || ApiKeyResolveError::Transient("timeout".into());
+        let keys =
+            keys_after_each_reload(vec![Ok("key-1"), Err(transient()), Err(transient())]).await;
+        assert_eq!(keys, vec![key("key-1"); 3]);
+    }
+
+    #[tokio::test]
+    async fn test_permanent_failure_drops_the_key() {
+        let permanent = ApiKeyResolveError::Permanent("secret not found".into());
+        let keys = keys_after_each_reload(vec![Ok("key-1"), Err(permanent), Ok("key-2")]).await;
+        // The key is dropped on the permanent failure, and a later success restores it.
+        assert_eq!(keys, vec![key("key-1"), None, key("key-2")]);
     }
 }
