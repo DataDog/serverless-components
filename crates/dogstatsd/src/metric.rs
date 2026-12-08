@@ -68,6 +68,10 @@ impl SortedTags {
         self.values.is_empty()
     }
 
+    pub(crate) fn remove_keys(&mut self, keys: &[Ustr]) {
+        self.values.retain(|(key, _)| !keys.contains(key));
+    }
+
     pub fn parse(tags_section: &str) -> Result<SortedTags, ParseError> {
         let total_tags = tags_section.bytes().filter(|&b| b == b',').count() + 1;
         let mut parsed_tags = Vec::with_capacity(total_tags);

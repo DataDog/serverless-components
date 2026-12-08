@@ -88,8 +88,18 @@ impl AggregatorService {
         tags: SortedTags,
         max_context: usize,
     ) -> Result<(Self, AggregatorHandle), crate::errors::Creation> {
+        Self::new_with_override_tag_keys(tags, Vec::new(), max_context)
+    }
+
+    /// See [`Aggregator::with_override_tag_keys`].
+    pub fn new_with_override_tag_keys(
+        tags: SortedTags,
+        override_tag_keys: Vec<Ustr>,
+        max_context: usize,
+    ) -> Result<(Self, AggregatorHandle), crate::errors::Creation> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let aggregator = Aggregator::new(tags, max_context)?;
+        let aggregator =
+            Aggregator::new(tags, max_context)?.with_override_tag_keys(override_tag_keys);
 
         let service = Self { aggregator, rx };
 
