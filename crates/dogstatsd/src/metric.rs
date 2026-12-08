@@ -11,6 +11,15 @@ use ustr::Ustr;
 
 pub const EMPTY_TAGS: SortedTags = SortedTags { values: Vec::new() };
 
+/// The lowercase letters and digits of a tag key. The intake lowercases tag keys and
+/// replaces other characters, so two keys with the same letters and digits can end
+/// up as the same key.
+pub(crate) fn key_letters(key: &str) -> impl Iterator<Item = char> + '_ {
+    key.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+}
+
 // https://docs.datadoghq.com/developers/dogstatsd/datagram_shell?tab=metrics#dogstatsd-protocol-v13
 
 /// Split input by the next pipe delimiter, returning the field and remaining input.
@@ -68,8 +77,11 @@ impl SortedTags {
         self.values.is_empty()
     }
 
-    pub(crate) fn remove_keys(&mut self, keys: &[Ustr]) {
-        self.values.retain(|(key, _)| !keys.contains(key));
+    /// Drop tags whose key has the same [`key_letters`] as one of `keys`, which must
+    /// already be in that form.
+    pub(crate) fn remove_keys(&mut self, keys: &[String]) {
+        self.values
+            .retain(|(key, _)| !keys.iter().any(|k| key_letters(key).eq(k.chars())));
     }
 
     pub fn parse(tags_section: &str) -> Result<SortedTags, ParseError> {
