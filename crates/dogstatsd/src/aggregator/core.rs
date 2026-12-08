@@ -926,13 +926,13 @@ pub mod tests {
             .unwrap()
             .with_override_tag_keys(vec!["site".into()]);
 
-        const SPOOFED: &str = "hits:3|c|#site:theirs,route:a|T1656581409";
+        const SPOOFED: &str = "hits:3|c|#Site:theirs,route:a|T1656581409";
         let spoofed = parse(SPOOFED).expect("parse failed");
         let plain = parse("hits:7|c|#route:a|T1656581409").expect("parse failed");
         aggregator.insert(spoofed).unwrap();
         aggregator.insert(plain).unwrap();
 
-        // With `site` dropped from the first metric, both share one context
+        // With `Site` dropped from the first metric, both share one context
         assert_eq!(aggregator.map.len(), 1);
 
         let lookup = parse(SPOOFED).expect("parse failed");
@@ -944,30 +944,5 @@ pub mod tests {
 
         let series = aggregator.to_series();
         assert_eq!(series.series[0].tags, vec!["route:a", "site:ours"]);
-    }
-
-    #[test]
-    fn override_tag_keys_match_on_letters_and_digits() {
-        let cases = [
-            ("website_id", true),
-            ("Website_ID", true),
-            ("website!id", true),
-            (" website_id", true),
-            ("website__id", true),
-            ("website.id", true),
-            ("website_ids", false),
-        ];
-        for (key, dropped) in cases {
-            let mut aggregator = Aggregator::new(SortedTags::parse("website_id:ours").unwrap(), 10)
-                .unwrap()
-                .with_override_tag_keys(vec!["website_id".into()]);
-            let metric = parse(&format!("hits:1|c|#{key}:theirs,route:a|T1656581409"))
-                .expect("parse failed");
-            aggregator.insert(metric).unwrap();
-
-            let tags = &aggregator.to_series().series[0].tags;
-            let kept = tags.iter().any(|tag| *tag == format!("{key}:theirs"));
-            assert_eq!(kept, !dropped, "key {key:?}, tags {tags:?}");
-        }
     }
 }

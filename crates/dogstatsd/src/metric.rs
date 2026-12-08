@@ -422,7 +422,7 @@ mod tests {
     use proptest::{collection, option, strategy::Strategy, string::string_regex};
     use ustr::Ustr;
 
-    use crate::metric::{MetricValue, SortedTags, id, parse, timestamp_to_bucket};
+    use crate::metric::{MetricValue, SortedTags, id, key_letters, parse, timestamp_to_bucket};
 
     use super::ParseError;
 
@@ -1140,6 +1140,26 @@ mod tests {
                 assert!(sketch.min().is_some());
             }
             _ => panic!("Expected distribution metric"),
+        }
+    }
+
+    #[test]
+    fn remove_keys_matches_on_letters_and_digits() {
+        let keys = vec![key_letters("website_id").collect::<String>()];
+        let cases = [
+            ("website_id", true),
+            ("Website_ID", true),
+            ("website!id", true),
+            (" website_id", true),
+            ("website__id", true),
+            ("website.id", true),
+            ("website_ids", false),
+        ];
+        for (key, dropped) in cases {
+            let mut tags = SortedTags::parse(&format!("{key}:theirs,route:a")).unwrap();
+            tags.remove_keys(&keys);
+            assert_eq!(tags.find_all(key).is_empty(), dropped, "key {key:?}");
+            assert!(!tags.find_all("route").is_empty(), "key {key:?}");
         }
     }
 }
