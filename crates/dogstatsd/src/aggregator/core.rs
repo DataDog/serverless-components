@@ -53,6 +53,7 @@ impl MetricValue {
 // full space of usize but the type system limits how we can express this today.
 pub struct Aggregator {
     tags: SortedTags,
+    override_tag_keys: Vec<String>,
     map: hash_table::HashTable<Metric>,
     max_batch_entries_single_metric: usize,
     max_batch_bytes_single_metric: u64,
@@ -76,6 +77,7 @@ impl Aggregator {
         }
         Ok(Self {
             tags,
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: constants::MAX_ENTRIES_SINGLE_METRIC,
             max_batch_bytes_single_metric: constants::MAX_SIZE_BYTES_SINGLE_METRIC,
@@ -85,14 +87,39 @@ impl Aggregator {
         })
     }
 
+    /// Drop a metric's own tags whose key is in `keys` when it is inserted, so the
+    /// aggregator's tags are the only value shipped for those keys.
+    ///
+    /// Keys match on their letters and digits, ignoring case, so `Site`, `site!` and
+    /// `_site` all match `site`: the intake would normalize them to `site`. This also
+    /// drops lookalikes that the intake keeps apart, such as `site.id` for `site_id`.
+    #[must_use]
+    pub fn with_override_tag_keys(mut self, keys: Vec<Ustr>) -> Self {
+        self.override_tag_keys = keys
+            .iter()
+            .map(|key| metric::key_letters(key).collect())
+            .collect();
+        self
+    }
+
+    fn remove_override_keys(&self, tags: &mut Option<SortedTags>) {
+        if let Some(tags) = tags.as_mut() {
+            tags.remove_keys(&self.override_tag_keys);
+        }
+    }
+
     /// Insert a `Metric` into the `Aggregator` at the current interval
     ///
     /// # Errors
     ///
     /// Function will return overflow error if more than
     /// `min(constants::MAX_CONTEXTS, CONTEXTS)` is exceeded.
-    pub fn insert(&mut self, metric: Metric) -> Result<(), errors::Insert> {
+    pub fn insert(&mut self, mut metric: Metric) -> Result<(), errors::Insert> {
+        if !self.override_tag_keys.is_empty() {
+            self.remove_override_keys(&mut metric.tags);
+        }
         let id = metric::id(metric.name, &metric.tags, metric.timestamp);
+        metric.id = id;
         let len = self.map.len();
 
         match self.map.entry(
@@ -244,13 +271,20 @@ impl Aggregator {
         batched_payloads
     }
 
+    /// Find a metric by the name, tags and timestamp it was inserted with.
     pub fn get_entry_by_id(
         &self,
         name: Ustr,
         tags: &Option<SortedTags>,
         timestamp: i64,
     ) -> Option<&Metric> {
-        let id = metric::id(name, tags, timestamp);
+        let id = if self.override_tag_keys.is_empty() {
+            metric::id(name, tags, timestamp)
+        } else {
+            let mut tags = tags.clone();
+            self.remove_override_keys(&mut tags);
+            metric::id(name, &tags, timestamp)
+        };
         self.map.find(id, |m| m.id == id)
     }
 }
@@ -541,6 +575,7 @@ pub mod tests {
         let tot = 12;
         let mut aggregator = Aggregator {
             tags: EMPTY_TAGS,
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: 1_000,
             max_batch_bytes_single_metric: 1_000,
@@ -566,6 +601,7 @@ pub mod tests {
         let max_bytes = SINGLE_DISTRIBUTION_SIZE * expected_distribution_per_batch as u64;
         let mut aggregator = Aggregator {
             tags: to_sorted_tags(),
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: 1_000,
             max_batch_bytes_single_metric: 1_000,
@@ -609,6 +645,7 @@ pub mod tests {
         let tot = 5;
         let mut aggregator = Aggregator {
             tags: to_sorted_tags(),
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: 1_000,
             max_batch_bytes_single_metric: 1_000,
@@ -675,6 +712,7 @@ pub mod tests {
         let tot = 13;
         let mut aggregator = Aggregator {
             tags: EMPTY_TAGS,
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: max_batch,
             max_batch_bytes_single_metric: 10_000,
@@ -702,6 +740,7 @@ pub mod tests {
         let max_bytes = SINGLE_METRIC_SIZE * expected_metrics_per_batch + 13;
         let mut aggregator = Aggregator {
             tags: to_sorted_tags(),
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: 1_000,
             max_batch_bytes_single_metric: max_bytes as u64,
@@ -737,6 +776,7 @@ pub mod tests {
         let tot = 5;
         let mut aggregator = Aggregator {
             tags: to_sorted_tags(),
+            override_tag_keys: Vec::new(),
             map: hash_table::HashTable::new(),
             max_batch_entries_single_metric: 1_000,
             max_batch_bytes_single_metric: max_bytes,
@@ -878,5 +918,31 @@ pub mod tests {
 
         let protos = aggregator.distributions_to_protobuf();
         assert_eq!(protos.sketches().len(), 1); // distribution
+    }
+
+    #[test]
+    fn override_tag_keys_replace_metric_tags() {
+        let mut aggregator = Aggregator::new(SortedTags::parse("site:ours").unwrap(), 10)
+            .unwrap()
+            .with_override_tag_keys(vec!["site".into()]);
+
+        const SPOOFED: &str = "hits:3|c|#Site:theirs,route:a|T1656581409";
+        let spoofed = parse(SPOOFED).expect("parse failed");
+        let plain = parse("hits:7|c|#route:a|T1656581409").expect("parse failed");
+        aggregator.insert(spoofed).unwrap();
+        aggregator.insert(plain).unwrap();
+
+        // With `Site` dropped from the first metric, both share one context
+        assert_eq!(aggregator.map.len(), 1);
+
+        let lookup = parse(SPOOFED).expect("parse failed");
+        assert!(
+            aggregator
+                .get_entry_by_id(lookup.name, &lookup.tags, lookup.timestamp)
+                .is_some()
+        );
+
+        let series = aggregator.to_series();
+        assert_eq!(series.series[0].tags, vec!["route:a", "site:ours"]);
     }
 }

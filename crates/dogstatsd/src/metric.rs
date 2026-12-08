@@ -11,6 +11,15 @@ use ustr::Ustr;
 
 pub const EMPTY_TAGS: SortedTags = SortedTags { values: Vec::new() };
 
+/// The lowercase letters and digits of a tag key. The intake lowercases tag keys and
+/// replaces other characters, so two keys with the same letters and digits can end
+/// up as the same key.
+pub(crate) fn key_letters(key: &str) -> impl Iterator<Item = char> + '_ {
+    key.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+}
+
 // https://docs.datadoghq.com/developers/dogstatsd/datagram_shell?tab=metrics#dogstatsd-protocol-v13
 
 /// Split input by the next pipe delimiter, returning the field and remaining input.
@@ -66,6 +75,13 @@ impl SortedTags {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Drop tags whose key has the same [`key_letters`] as one of `keys`, which must
+    /// already be in that form.
+    pub(crate) fn remove_keys(&mut self, keys: &[String]) {
+        self.values
+            .retain(|(key, _)| !keys.iter().any(|k| key_letters(key).eq(k.chars())));
     }
 
     pub fn parse(tags_section: &str) -> Result<SortedTags, ParseError> {
@@ -406,7 +422,7 @@ mod tests {
     use proptest::{collection, option, strategy::Strategy, string::string_regex};
     use ustr::Ustr;
 
-    use crate::metric::{MetricValue, SortedTags, id, parse, timestamp_to_bucket};
+    use crate::metric::{MetricValue, SortedTags, id, key_letters, parse, timestamp_to_bucket};
 
     use super::ParseError;
 
@@ -1124,6 +1140,26 @@ mod tests {
                 assert!(sketch.min().is_some());
             }
             _ => panic!("Expected distribution metric"),
+        }
+    }
+
+    #[test]
+    fn remove_keys_matches_on_letters_and_digits() {
+        let keys = vec![key_letters("website_id").collect::<String>()];
+        let cases = [
+            ("website_id", true),
+            ("Website_ID", true),
+            ("website!id", true),
+            (" website_id", true),
+            ("website__id", true),
+            ("website.id", true),
+            ("website_ids", false),
+        ];
+        for (key, dropped) in cases {
+            let mut tags = SortedTags::parse(&format!("{key}:theirs,route:a")).unwrap();
+            tags.remove_keys(&keys);
+            assert_eq!(tags.find_all(key).is_empty(), dropped, "key {key:?}");
+            assert!(!tags.find_all("route").is_empty(), "key {key:?}");
         }
     }
 }
