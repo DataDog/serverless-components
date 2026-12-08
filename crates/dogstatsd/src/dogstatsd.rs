@@ -683,12 +683,17 @@ static DROP_WARNINGS: DropWarnings = DropWarnings::new();
 fn log_dropped(kind: Dropped, m: &str) {
     if DROP_WARNINGS.first(kind) {
         warn!(
-            "DogStatsD does not support {} messages and drops them. Later ones are logged at debug level. Message: {}",
+            "Dropped a DogStatsD {kind} message. The serverless DogStatsD server in this process \
+             accepts only count (|c), gauge (|g) and distribution (|d) metrics. Further {kind} \
+             messages are logged at debug level. Message: {m}",
+            kind = kind.name(),
+        );
+    } else {
+        debug!(
+            "Serverless DogStatsD dropped unsupported {} message: {}",
             kind.name(),
             m
         );
-    } else {
-        debug!("DogStatsD dropped a {} message: {}", kind.name(), m);
     }
 }
 
