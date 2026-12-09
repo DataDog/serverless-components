@@ -269,16 +269,8 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
 
     let vals = parse_values(values)?;
 
-    // Open question: do we allow dup tags?
-    let metric_value = match metric_type {
-        "c" => MetricValue::Count(vals.iter().sum()),
-        #[allow(clippy::expect_used)]
-        "g" => MetricValue::Gauge(*vals.last().expect("parse_values returns a value")),
-        "d" => {
-            let mut sketch = DDSketch::default();
-            sketch.insert_many(&vals);
-            MetricValue::Distribution(sketch)
-        }
+    match metric_type {
+        "c" | "g" | "d" => {}
         "h" | "s" | "ms" => {
             return Err(ParseError::UnsupportedType(metric_type.to_string()));
         }
@@ -301,8 +293,8 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
     // Parse optional fields in any order
     let mut tags: Option<SortedTags> = None;
     let mut timestamp: Option<i64> = None;
-    // sample_rate and container_id are parsed but currently unused
-    let mut _sample_rate: Option<f64> = None;
+    let mut sample_rate: Option<f64> = None;
+    // container_id is parsed but currently unused
     let mut _container_id: Option<&str> = None;
 
     let mut current = remaining;
@@ -327,7 +319,7 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
                 .round() as i64;
             timestamp = Some(sec);
         } else if let Some(sr_str) = field.strip_prefix('@') {
-            _sample_rate = Some(
+            sample_rate = Some(
                 sr_str
                     .parse::<f64>()
                     .map_err(|_| ParseError::Raw(format!("Invalid sample rate: @{}", sr_str)))?,
@@ -339,6 +331,25 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
 
         current = next;
     }
+
+    // Gauges ignore the sample rate. So do timestamped counts, which are pre-aggregated points.
+    let weight = if metric_type == "c" && timestamp.is_some() {
+        1.0
+    } else {
+        sample_weight(sample_rate)
+    };
+    // Open question: do we allow dup tags?
+    let metric_value = match metric_type {
+        "c" => MetricValue::Count(vals.iter().sum::<f64>() * weight),
+        "d" if weight == 1.0 => {
+            let mut sketch = DDSketch::default();
+            sketch.insert_many(&vals);
+            MetricValue::Distribution(sketch)
+        }
+        "d" => MetricValue::Distribution(weighted_sketch(&vals, weight)),
+        #[allow(clippy::expect_used)]
+        _ => MetricValue::Gauge(*vals.last().expect("parse_values returns a value")),
+    };
 
     let parsed_timestamp = timestamp_to_bucket(timestamp.unwrap_or(now));
     let name_ustr = Ustr::from(name);
@@ -368,6 +379,39 @@ fn parse_values(values: &str) -> Result<Vec<f64>, ParseError> {
         return Err(ParseError::Raw("Missing value".to_string()));
     }
     Ok(vals)
+}
+
+/// Builds a sketch where each value stands for `weight` values. The bins and the count use the
+/// truncated weight, and the sum uses the exact weight.
+fn weighted_sketch(vals: &[f64], weight: f64) -> DDSketch {
+    let mut sketch = DDSketch::default();
+    let n = weight as u64;
+    for v in vals {
+        sketch.insert_n(*v, n);
+    }
+    let bins = sketch
+        .bins()
+        .iter()
+        // Keys come from i16 bins, so the conversion is lossless.
+        .map(|b| (b.key() as i16, b.count()))
+        .collect::<Vec<_>>();
+    DDSketch::from_raw_parts(
+        bins,
+        sketch.count(),
+        sketch.min().unwrap_or_default(),
+        sketch.max().unwrap_or_default(),
+        vals.iter().sum::<f64>() * weight,
+        sketch.avg().unwrap_or_default(),
+    )
+}
+
+/// Returns how many values one sampled value stands for, `1 / sample_rate`. A missing rate, or
+/// one outside (0, 1], counts as 1.
+fn sample_weight(sample_rate: Option<f64>) -> f64 {
+    match sample_rate {
+        Some(rate) if rate > 0.0 && rate <= 1.0 => 1.0 / rate,
+        _ => 1.0,
+    }
 }
 
 /// Create an ID given a name and tagset.
@@ -405,7 +449,7 @@ pub fn id(name: Ustr, tags: &Option<SortedTags>, timestamp: i64) -> u64 {
 //  * g -- GAUGE, allows packed values, last one wins
 //  * d -- DISTRIBUTION, allows packed values, each inserted into the sketch
 //
-// SAMPLE_RATE ignored for the sake of simplicity.
+// SAMPLE_RATE weights counts and distributions by 1 / SAMPLE_RATE.
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -413,7 +457,7 @@ mod tests {
     use proptest::{collection, option, strategy::Strategy, string::string_regex};
     use ustr::Ustr;
 
-    use crate::metric::{MetricValue, SortedTags, id, parse, timestamp_to_bucket};
+    use crate::metric::{MetricValue, SortedTags, id, parse, sample_weight, timestamp_to_bucket};
 
     use super::ParseError;
 
@@ -754,26 +798,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_sample_rate() {
-        // Test that sample rate is parsed without error (even though unused)
-        let input = "test.metric:10|c|@0.5";
-        let metric = parse(input).unwrap();
-        assert_eq!(metric.name.as_str(), "test.metric");
-        if let MetricValue::Count(v) = metric.value {
-            assert_eq!(v, 10.0);
-        } else {
-            panic!("Expected count metric");
-        }
-    }
-
-    #[test]
     fn parse_sample_rate_with_tags() {
         // Test sample rate with tags in mixed order
         let input = "test.metric:10|c|@0.1|#env:prod";
         let metric = parse(input).unwrap();
         assert_eq!(metric.name.as_str(), "test.metric");
         if let MetricValue::Count(v) = metric.value {
-            assert_eq!(v, 10.0);
+            assert_eq!(v, 100.0);
         } else {
             panic!("Expected count metric");
         }
@@ -932,6 +963,22 @@ mod tests {
             ("m:5:10:15|g", Parsed::Gauge(15.0)),
             ("m:7|d", Parsed::Sketch(1, 7.0, 7.0, 7.0)),
             ("m:1:2:3|d", Parsed::Sketch(3, 1.0, 3.0, 6.0)),
+            ("m:10|c|@0.5", Parsed::Count(20.0)),
+            ("m:10|c|@0.5|T1656581409", Parsed::Count(10.0)),
+            ("m:1:2|c|@0.25", Parsed::Count(12.0)),
+            ("m:5|g|@0.5", Parsed::Gauge(5.0)),
+            ("m:3|d|@0.5", Parsed::Sketch(2, 3.0, 3.0, 6.0)),
+            ("m:1:2|d|@0.5", Parsed::Sketch(4, 1.0, 2.0, 6.0)),
+            // The count truncates 1 / 0.3 to 3; the sum uses 3.33 copies.
+            (
+                "m:4|d|@0.3",
+                Parsed::Sketch(3, 4.0, 4.0, 13.333333333333334),
+            ),
+            // 1/93 as the Java client writes it, with six decimals.
+            (
+                "m:1|d|@0.010753",
+                Parsed::Sketch(92, 1.0, 1.0, 92.99730307821073),
+            ),
         ];
         for (input, expected) in cases {
             let parsed = match parse(input).unwrap().value {
@@ -945,6 +992,24 @@ mod tests {
                 ),
             };
             assert_eq!(parsed, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn sample_weight_by_rate() {
+        let cases = [
+            (None, 1.0),
+            (Some(1.0), 1.0),
+            (Some(0.5), 2.0),
+            (Some(0.1), 10.0),
+            (Some(0.0), 1.0),
+            (Some(-0.5), 1.0),
+            (Some(1.5), 1.0),
+            (Some(f64::INFINITY), 1.0),
+            (Some(f64::NAN), 1.0),
+        ];
+        for (rate, expected) in cases {
+            assert_eq!(sample_weight(rate), expected, "{rate:?}");
         }
     }
 
@@ -1013,7 +1078,7 @@ mod tests {
 
     #[test]
     fn parse_sample_rate_negative() {
-        // Negative sample rates should be accepted by parser (validation is application-level)
+        // A negative sample rate is accepted and counts as unsampled
         let input = "test.metric:10|c|@-0.5";
         let metric = parse(input).unwrap();
         assert_eq!(metric.name.as_str(), "test.metric");
@@ -1026,7 +1091,7 @@ mod tests {
 
     #[test]
     fn parse_sample_rate_infinity() {
-        // Infinity as sample rate is accepted by f64 parser (semantic validation is application-level)
+        // An infinite sample rate is accepted and counts as unsampled
         let input = "test.metric:10|c|@inf";
         let metric = parse(input).unwrap();
         assert_eq!(metric.name.as_str(), "test.metric");
