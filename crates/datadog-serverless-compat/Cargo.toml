@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 zstd = { version = "0.14.3", default-features = false }
 rc-x509-client = { git = "https://github.com/DataDog/libdd-rc", rev = "dafaa233f78bcabb3d1329f81c818ac15ab92890", default-features = false, features = ["non-fips"] }
+rc-x509-proto = { git = "https://github.com/DataDog/libdd-rc", rev = "dafaa233f78bcabb3d1329f81c818ac15ab92890" }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 futures = "0.3"
 
 [dev-dependencies]
