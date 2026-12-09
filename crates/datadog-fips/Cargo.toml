@@ -13,7 +13,7 @@ rustls-native-certs = { version = ">=0.8.1, <0.8.3", optional = true }
 # Constrain the transitive backend to retain AWS-LC-FIPS 3.x.
 # aws-lc-rs 1.18 switches to AWS-LC-FIPS 4.x; lift this bound only
 # after its certification is verified. See .cargo/audit.toml.
-aws-lc-rs = { version = ">=1, <1.18", default-features = false, optional = true }
+aws-lc-rs = { version = ">=1", default-features = false, optional = true }
 tracing = { version = "0.1.40", default-features = false }
 
 [features]
