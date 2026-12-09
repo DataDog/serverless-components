@@ -62,8 +62,44 @@ struct StatsConcentratorComponents {
     service_handle: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug)]
+struct SpikeConn;
+
+impl rc_x509_client::host_runtime::Connection for SpikeConn {
+    type Incoming = futures::stream::Pending<
+        Result<
+            rc_x509_client::codec::ServerToClient,
+            rc_x509_client::codec::DecodingError,
+        >,
+    >;
+
+    async fn send(
+        &mut self,
+        _payload: rc_x509_client::codec::ClientToServer,
+    ) -> Result<(), rc_x509_client::host_runtime::ConnectionErr> {
+        Ok(())
+    }
+
+    fn take_recv_stream(&mut self) -> Option<Self::Incoming> {
+        Some(futures::stream::pending())
+    }
+}
+
 #[tokio::main]
 pub async fn main() {
+    if env::var("DD_RC_V2_SPIKE").is_ok() {
+        use rc_x509_client::entrypoint::LibraryEntrypoint;
+        let rc = rc_x509_client::entrypoint::Main::new(rc_x509_client::AppInfo::new(
+            "datadog-serverless-compat",
+            "0.1.0",
+        ));
+        let (shutdown, _ctl) = rc_x509_client::ShutdownSignal::new();
+        let events = futures::stream::pending::<
+            rc_x509_client::connection::ConnectionUpdate<SpikeConn>,
+        >();
+        rc.entrypoint(shutdown, events).await;
+        return;
+    }
     let log_level = env::var("DD_LOG_LEVEL")
         .map(|val| val.to_lowercase())
         .unwrap_or("info".to_string());
