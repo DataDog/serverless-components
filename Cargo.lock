@@ -497,10 +497,12 @@ version = "0.1.0"
 name = "datadog-fips"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-fips-sys",
  "aws-lc-rs",
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "rustls-webpki",
  "tracing",
 ]
 
