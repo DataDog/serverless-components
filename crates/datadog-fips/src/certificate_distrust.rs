@@ -3,9 +3,8 @@
 
 //! Rejects compromised public keys in presented server certificates and configured trust anchors.
 //!
-//! The upstream WebPKI fix requires an aws-lc-rs version outside the current FIPS dependency
-//! constraints. Remove this wrapper when the upstream fix is compatible with the approved crypto
-//! dependencies.
+//! Upstream `rustls-webpki >= 0.103.16` also distrusts these keys; this wrapper additionally
+//! rejects them anywhere in the presented chain and in configured trust anchors.
 //!
 //! This check is deliberately conservative: a blocked certificate anywhere in the presented chain
 //! rejects the connection, even if path building could ignore it or find an alternative valid path.
@@ -249,12 +248,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_all_twelve_affected_chains_accepted_by_unmodified_webpki() {
-        let baseline = unprotected(roots());
+    fn rejects_all_twelve_affected_chains() {
         let verifier = protected(roots());
         for &(host, pem) in AFFECTED_CHAINS {
             let chain = chain(pem);
-            verify(baseline.as_ref(), host, &chain).expect(host);
             assert_distrusted(verify(&verifier, host, &chain));
         }
     }
@@ -297,12 +294,6 @@ mod tests {
         roots
             .add(affected[1].clone())
             .expect("intermediate can be trusted explicitly");
-        verify(
-            unprotected(roots.clone()).as_ref(),
-            AFFECTED_CHAINS[0].0,
-            &affected[..1],
-        )
-        .expect("unmodified verifier trusts the explicitly configured intermediate");
         let error = verify(&protected(roots), AFFECTED_CHAINS[0].0, &affected[..1])
             .expect_err("blocked anchor removed");
         assert_eq!(
