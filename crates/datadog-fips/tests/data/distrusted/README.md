@@ -15,7 +15,6 @@ key blocklist, rather than missing roots. The last root supports the unaffected 
 No private keys are included.
 
 Tests use a fixed validation time of October 20, 2026, 14:40 UTC and require
-`CertificateError::ApplicationVerificationFailure` for presented blocked keys. Every affected chain
-must also pass the unmodified WebPKI verifier with these same roots.
+`CertificateError::ApplicationVerificationFailure` for presented blocked keys.
 Additional tests exercise blocked leaves, omitted trust anchors, unused blocked intermediates,
 malformed certificates, and preserved hostname, expiry, and signature validation.

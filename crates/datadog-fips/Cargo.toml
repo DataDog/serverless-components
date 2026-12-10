@@ -8,14 +8,17 @@ repository.workspace = true
 
 [dependencies]
 reqwest = { version = "0.12.4", features = ["json", "http2"], default-features = false }
-rustls = { version = "0.23.18", default-features = false, features = ["fips"], optional = true }
+# Ensure downstream consumers (FIPS and non-FIPS) resolve the rustls and rustls-webpki security fixes.
+rustls = { version = "0.23.46", default-features = false }
+rustls-webpki = { version = "0.103.16", default-features = false }
 rustls-native-certs = { version = ">=0.8.1, <0.8.3", optional = true }
-# Constrain the transitive backend to retain AWS-LC-FIPS 3.x.
-# aws-lc-rs 1.18 switches to AWS-LC-FIPS 4.x; lift this bound only
-# after its certification is verified. See .cargo/audit.toml.
-aws-lc-rs = { version = ">=1, <1.18", default-features = false, optional = true }
+# Constrain the transitive backend to NIST CMVP-certified AWS-LC-FIPS 4.x
+# (certificates #5595 dynamic, #5596 static; see aws/aws-lc#3830).
+# Re-check CMVP coverage when updating aws-lc-fips-sys or raising these bounds.
+aws-lc-rs = { version = ">=1.18, <1.20", default-features = false, optional = true }
+aws-lc-fips-sys = { version = ">=0.14, <0.15", default-features = false, optional = true }
 tracing = { version = "0.1.40", default-features = false }
 
 [features]
 default = [ "reqwest/rustls-tls" ]
-fips = [ "reqwest/rustls-tls-no-provider", "rustls", "rustls-native-certs", "dep:aws-lc-rs" ]
+fips = [ "reqwest/rustls-tls-no-provider", "rustls/fips", "rustls-native-certs", "dep:aws-lc-rs", "dep:aws-lc-fips-sys" ]
