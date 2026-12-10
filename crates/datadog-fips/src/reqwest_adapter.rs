@@ -44,11 +44,9 @@ pub fn create_reqwest_client_builder() -> Result<ClientBuilder, Box<dyn Error>> 
 
     // FIPS typically requires TLS 1.2 or higher
     let versions = rustls::ALL_VERSIONS.to_vec();
-    let config_builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&versions)
-        .map_err(|_| "Failed to set protocol versions")?;
-
-    let config = config_builder
+        .map_err(|_| "Failed to set protocol versions")?
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
 
