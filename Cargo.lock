@@ -43,9 +43,9 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
 name = "arc-swap"
-version = "1.9.0"
+version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a07d1f37ff60921c83bdfc7407723bdefe89b44b98a9b772f225c8f9d67141a6"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
 ]
@@ -560,16 +560,18 @@ dependencies = [
 
 [[package]]
 name = "datadog-opentelemetry"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "012c23ac630133bda8f22b5b3ced2e9301a80d7bebda6777a070c91cde982cb9"
+checksum = "ba6bb58c0689342fb24bf5cf31420b55c72565563d4b33bb2015a2f286418e8a"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
  "bumpalo",
  "ctor",
+ "datadog-telemetry-api",
  "foldhash 0.1.5",
+ "getrandom 0.4.2",
  "hashbrown 0.15.5",
  "hostname",
  "hyper",
@@ -585,7 +587,6 @@ dependencies = [
  "libdd-tinybytes",
  "libdd-trace-model",
  "libdd-trace-utils",
- "lru",
  "opentelemetry",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
@@ -644,6 +645,16 @@ name = "datadog-serverless-logging"
 version = "0.1.0"
 dependencies = [
  "tracing-subscriber",
+]
+
+[[package]]
+name = "datadog-telemetry-api"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e83e3c1de17e869392b01747f1ffbdd0228b7448798a66897f1614c193a3b1d8"
+dependencies = [
+ "arc-swap",
+ "opentelemetry",
 ]
 
 [[package]]
