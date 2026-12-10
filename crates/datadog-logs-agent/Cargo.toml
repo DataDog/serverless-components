@@ -23,6 +23,9 @@ futures = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1.37.0", default-features = false, features = ["sync", "net"] }
 tracing = { version = "0.1.40", default-features = false }
 zstd = { version = "0.14.3", default-features = false }
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "server", "router"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"]}
 
 [dev-dependencies]
 http = "1"
