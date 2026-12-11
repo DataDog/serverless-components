@@ -15,6 +15,7 @@ use tracing::debug;
 
 use crate::intake_entry::IntakeEntry;
 
+// OTEL* constants specify the keys of the attributes that will be used to preserve the original OpenTelemetry logs attributes
 const OTEL_TRACE_ID: &str = "otel.trace_id";
 const OTEL_SPAN_ID: &str = "otel.span_id";
 const OTEL_SEVERITY_NUMBER: &str = "otel.severity_number";
@@ -23,6 +24,7 @@ const OTEL_TIMESTAMP: &str = "otel.timestamp";
 const OTEL_SCOPE_NAME: &str = "otel.scope.name";
 const OTEL_SCOPE_VERSION: &str = "otel.scope.version";
 const OTEL_EVENT_NAME: &str = "otel.event_name";
+// DD* constants specify the keys of the attributes that will be used to represent Datadog counterparts to the OpenTelemetry Logs attributes
 const DD_TRACE_ID: &str = "dd.trace_id";
 const DD_SPAN_ID: &str = "dd.span_id";
 
@@ -48,9 +50,9 @@ fn value_of(kv: &KeyValue) -> &AnyValue {
 }
 
 /// Converts the severity number to a log level
-/// https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/data-model.md#field-severitynumber
+/// <https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/data-model.md#field-severitynumber>
 /// This is not exactly Datadog log levels, but derived from range name from above link
-/// See https://docs.datadoghq.com/logs/log_configuration/processors/log_status_remapper/ for details on how it maps to Datadog levels
+/// See <https://docs.datadoghq.com/logs/log_configuration/processors/log_status_remapper/> for details on how it maps to Datadog levels
 fn status_from_severity_number(severity: i32) -> &'static str {
     match severity {
         ..=4 => "trace",
@@ -63,7 +65,7 @@ fn status_from_severity_number(severity: i32) -> &'static str {
     }
 }
 
-/// Plain decimal for 1e-6 <= |f| < 1e21, otherwise `e` notation with a signed exponent (1e21, 1.5e-7).
+/// Plain decimal for 1e-6 <= |f| < 1e21, otherwise `e` notation with a signed exponent (1e+21, 1.5e-7).
 fn double_as_string(f: f64) -> String {
     if f.is_nan() {
         return "NaN".to_string();
@@ -84,8 +86,8 @@ fn double_as_string(f: f64) -> String {
     }
 }
 
-/// Converts an OTLP AnyValue to a JSON value, if possible.
-/// https://pkg.go.dev/go.opentelemetry.io/collector/pdata/pcommon#ByteSlice.AsRaw
+/// Converts an OTLP AnyValue to a JSON value.
+/// <https://pkg.go.dev/go.opentelemetry.io/collector/pdata/pcommon#Value.AsRaw>
 fn as_raw(value: &AnyValue) -> Value {
     match value.value.as_ref() {
         None | Some(any_value::Value::StringValueStrindex(_)) => Value::Null,
@@ -112,8 +114,8 @@ fn as_raw(value: &AnyValue) -> Value {
     }
 }
 
-/// Converts an AnyValue to a String, if possible.
-/// https://pkg.go.dev/go.opentelemetry.io/collector/pdata/pcommon#Value.AsString
+/// Converts an AnyValue to a String.
+/// <https://pkg.go.dev/go.opentelemetry.io/collector/pdata/pcommon#Value.AsString>
 fn as_string(value: &AnyValue) -> String {
     match value.value.as_ref() {
         None | Some(any_value::Value::StringValueStrindex(_)) => String::new(),
@@ -128,7 +130,7 @@ fn as_string(value: &AnyValue) -> String {
     }
 }
 
-/// Maps become dotted keys (`a.b`), arrays stay arrays, and values that are not a string, int, bool or double
+/// Maps become dotted keys (`a.b`), arrays stay arrays; an array element that is a map stays an object. Bytes and maps past the depth limit become strings.
 /// (bytes, maps past the depth limit) become strings.
 fn flatten_attribute(key: &str, value: &AnyValue, depth: usize) -> Map<String, Value> {
     let mut result = Map::new();
@@ -169,11 +171,12 @@ fn flatten_attribute(key: &str, value: &AnyValue, depth: usize) -> Map<String, V
     result
 }
 
+/// Converts bytes to lowercase hex text.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Converts hex text to N bytes.
+/// Converts 2 * N hex digits to N bytes.
 fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let digits = s.as_bytes();
     if digits.len() != N * 2 {
@@ -189,7 +192,8 @@ fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// The last 8 bytes, big-endian: the 64-bit id Datadog uses.
+/// Converts a trace/span id to the 64-bit number Datadog uses: the last 8 bytes, big-endian.
+/// A 16-byte trace id gives its low 64 bits, and an 8-byte span id is used whole.
 fn low_u64(bytes: &[u8]) -> u64 {
     let start = bytes.len().saturating_sub(8);
     bytes[start..]
@@ -198,6 +202,12 @@ fn low_u64(bytes: &[u8]) -> u64 {
 }
 
 /// Maps one log record to a Datadog entry.
+///
+/// Differences from the Go agent:
+/// - Resource attributes do not become tags.
+/// - The time is the typed timestamp field (ms); the ns value is kept as otel.timestamp.
+/// - An empty status becomes info.
+/// - Attributes named like a typed field become `otel.<name>``, or are dropped if that name is taken.
 fn transform(
     record: &LogRecord,
     resource_attrs: &[KeyValue],
@@ -250,6 +260,7 @@ fn transform(
     for kv in resource_attrs {
         let value = value_of(kv);
         match kv.key.as_str() {
+            // "hostname" and "service" are reserved keywords; prefix them so they aren't overwritten
             "hostname" | "service" => {
                 attrs.insert(format!("otel.{}", kv.key), as_string(value).into());
             }
@@ -259,6 +270,7 @@ fn transform(
         }
     }
 
+    // The instrumentation scope's Name/Version are canonical but processed last, so only fill them in if a log or resource attribute hasn't already set otel.scope.name/version
     if let Some(scope) = scope {
         for kv in &scope.attributes {
             attrs.insert(kv.key.clone(), as_string(value_of(kv)).into());
@@ -285,6 +297,7 @@ fn transform(
         attrs.insert(OTEL_SPAN_ID.to_string(), hex(&record.span_id).into());
     }
 
+    // We want to use the severity that the client has set on the log and let Datadog backend decide the appropriate level
     if !record.severity_text.is_empty() {
         if status.is_empty() {
             status = record.severity_text.clone();
@@ -311,6 +324,7 @@ fn transform(
         record.observed_time_unix_nano
     };
     let timestamp = if nanos != 0 {
+        // We are retaining the nano second precision in this property
         attrs.insert(OTEL_TIMESTAMP.to_string(), nanos.to_string().into());
         (nanos / 1_000_000) as i64
     } else {
@@ -323,6 +337,7 @@ fn transform(
             record.event_name.clone().into(),
         );
     }
+    // Set the Message to the Body in case it wasn't already parsed as part of the attributes
     if message.is_empty() {
         message = record.body.as_ref().map(as_string).unwrap_or_default();
     }
@@ -348,7 +363,7 @@ fn transform(
     }
 }
 
-/// Maps every log record in the request.
+/// Maps every log record in the request. Records with no time get `now_ms` (Unix ms).
 pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeEntry> {
     let mut entries = Vec::new();
     for resource_logs in &request.resource_logs {
@@ -368,4 +383,498 @@ pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeE
         }
     }
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
+    use opentelemetry_proto::tonic::logs::v1::{ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use serde_json::json;
+
+    const NOW_MS: i64 = 42;
+
+    fn str_attr(key: &str, value: &str) -> KeyValue {
+        attr(key, any_value::Value::StringValue(value.into()))
+    }
+
+    fn int_attr(key: &str, value: i64) -> KeyValue {
+        attr(key, any_value::Value::IntValue(value))
+    }
+
+    fn double_attr(key: &str, value: f64) -> KeyValue {
+        attr(key, any_value::Value::DoubleValue(value))
+    }
+
+    fn attr(key: &str, value: any_value::Value) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        }
+    }
+
+    fn map_attr(key: &str, values: Vec<KeyValue>) -> KeyValue {
+        attr(key, any_value::Value::KvlistValue(KeyValueList { values }))
+    }
+
+    fn named_scope(name: &str) -> InstrumentationScope {
+        InstrumentationScope {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn body(text: &str) -> Option<AnyValue> {
+        Some(AnyValue {
+            value: Some(any_value::Value::StringValue(text.into())),
+        })
+    }
+
+    fn request(
+        resource: Vec<KeyValue>,
+        scope: InstrumentationScope,
+        record: LogRecord,
+    ) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: resource,
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(scope),
+                    log_records: vec![record],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn double_as_string_table() {
+        let cases = [
+            (1.5, "1.5"),
+            (2.0, "2"),
+            (0.000001, "0.000001"),
+            (123456789.125, "123456789.125"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e-7, "1.5e-7"),
+            (1e-10, "1e-10"),
+            (-1e21, "-1e+21"),
+            (-0.0, "-0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(double_as_string(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn status_from_severity_number_table() {
+        let cases = [
+            (-1, "trace"),
+            (1, "trace"),
+            (4, "trace"),
+            (5, "debug"),
+            (8, "debug"),
+            (9, "info"),
+            (12, "info"),
+            (13, "warn"),
+            (16, "warn"),
+            (17, "error"),
+            (20, "error"),
+            (21, "fatal"),
+            (24, "fatal"),
+            (25, "error"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(status_from_severity_number(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn translate_table() {
+        struct Case {
+            name: &'static str,
+            resource: Vec<KeyValue>,
+            scope: InstrumentationScope,
+            record: LogRecord,
+            want: Value,
+        }
+        let cases = vec![
+            Case {
+                name: "host line: severity text wins, time becomes ms and ns",
+                resource: vec![
+                    str_attr("service.name", "func-app"),
+                    str_attr("cloud.region", "eastus"),
+                ],
+                scope: named_scope("Function.hello"),
+                record: LogRecord {
+                    time_unix_nano: 1_700_000_000_123_456_789,
+                    severity_number: 9,
+                    severity_text: "Information".into(),
+                    body: body("Executing 'Functions.hello'"),
+                    attributes: vec![
+                        str_attr("invocationId", "inv-1"),
+                        str_attr("functionName", "hello"),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "Executing 'Functions.hello'",
+                    "timestamp": 1_700_000_000_123_i64,
+                    "status": "Information",
+                    "cloud.region": "eastus",
+                    "functionName": "hello",
+                    "invocationId": "inv-1",
+                    "otel.scope.name": "Function.hello",
+                    "otel.severity_number": "9",
+                    "otel.severity_text": "Information",
+                    "otel.timestamp": "1700000000123456789",
+                    "service.name": "func-app",
+                }),
+            },
+            Case {
+                name: "record trace and span ids: decimal low 64 bits and full hex",
+                resource: vec![],
+                scope: named_scope("Function.hello.User"),
+                record: LogRecord {
+                    severity_number: 17,
+                    severity_text: "Error".into(),
+                    body: body("payment failed"),
+                    trace_id: (0x01..=0x10).collect(),
+                    span_id: (0x11..=0x18).collect(),
+                    attributes: vec![str_attr("exception.type", "TimeoutException")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "payment failed",
+                    "timestamp": NOW_MS,
+                    "status": "Error",
+                    "dd.span_id": "1230066625199609624",
+                    "dd.trace_id": "651345242494996240",
+                    "exception.type": "TimeoutException",
+                    "otel.scope.name": "Function.hello.User",
+                    "otel.severity_number": "17",
+                    "otel.severity_text": "Error",
+                    "otel.span_id": "1112131415161718",
+                    "otel.trace_id": "0102030405060708090a0b0c0d0e0f10",
+                }),
+            },
+            Case {
+                name: "attribute aliases set message, status and ids, case-insensitively",
+                resource: vec![],
+                scope: named_scope("Function.hello.User"),
+                record: LogRecord {
+                    body: body("ignored body"),
+                    attributes: vec![
+                        str_attr("Message", "from attr"),
+                        str_attr("LEVEL", "WARN"),
+                        str_attr("trace_id", "0123456789abcdef0123456789abcdef"),
+                        str_attr("span_id", "0123456789abcdef"),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "from attr",
+                    "timestamp": NOW_MS,
+                    "status": "WARN",
+                    "dd.span_id": "81985529216486895",
+                    "dd.trace_id": "81985529216486895",
+                    "otel.scope.name": "Function.hello.User",
+                    "otel.span_id": "0123456789abcdef",
+                    "otel.trace_id": "0123456789abcdef0123456789abcdef",
+                }),
+            },
+            Case {
+                name: "malformed id aliases are dropped",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    attributes: vec![
+                        str_attr("trace_id", "0123456789abcdef"),
+                        str_attr("span_id", "0123456789abcde"),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
+                name: "record attributes keep their type and nested ones are flattened",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    attributes: vec![
+                        int_attr("retries", 3),
+                        double_attr("elapsed", 2.0),
+                        map_attr(
+                            "http",
+                            vec![
+                                str_attr("method", "GET"),
+                                map_attr("headers", vec![str_attr("host", "example.com")]),
+                            ],
+                        ),
+                        attr(
+                            "tags",
+                            any_value::Value::ArrayValue(ArrayValue {
+                                values: vec![
+                                    AnyValue {
+                                        value: Some(any_value::Value::StringValue("a".into())),
+                                    },
+                                    AnyValue {
+                                        value: Some(any_value::Value::IntValue(2)),
+                                    },
+                                    AnyValue {
+                                        value: Some(any_value::Value::KvlistValue(KeyValueList {
+                                            values: vec![map_attr("x", vec![int_attr("y", 1)])],
+                                        })),
+                                    },
+                                ],
+                            }),
+                        ),
+                        attr("blob", any_value::Value::BytesValue(vec![0, 1, 2, 250])),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "blob": "AAEC+g==",
+                    "elapsed": 2,
+                    "http.headers.host": "example.com",
+                    "http.method": "GET",
+                    "otel.scope.name": "x",
+                    "retries": 3,
+                    "tags": ["a", 2, {"x.y": 1}],
+                }),
+            },
+            Case {
+                name: "resource attributes are strings; reserved names never replace an otel.* value",
+                resource: vec![
+                    int_attr("count", 3),
+                    double_attr("ratio", 2.0),
+                    str_attr("hostname", "res-host"),
+                    str_attr("service", "svc"),
+                ],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    time_unix_nano: 1_700_000_000_123_456_789,
+                    attributes: vec![
+                        str_attr("service", "rec-svc"),
+                        str_attr("timestamp", "rec-ts"),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": 1_700_000_000_123_i64,
+                    "status": "info",
+                    "count": "3",
+                    "otel.hostname": "res-host",
+                    "otel.scope.name": "x",
+                    "otel.service": "svc",
+                    "otel.timestamp": "1700000000123456789",
+                    "ratio": "2",
+                }),
+            },
+            Case {
+                name: "observed time is used when the record has no time",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    observed_time_unix_nano: 1_700_000_001_999_999_999,
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": 1_700_000_001_999_i64,
+                    "status": "info",
+                    "otel.scope.name": "x",
+                    "otel.timestamp": "1700000001999999999",
+                }),
+            },
+            Case {
+                name: "ddtags is the typed field and the event name is kept",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    event_name: "my.event".into(),
+                    attributes: vec![str_attr("ddtags", "env:prod,team:x")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "ddtags": "env:prod,team:x",
+                    "otel.event_name": "my.event",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
+                name: "scope version and attributes are kept",
+                resource: vec![],
+                scope: InstrumentationScope {
+                    name: "S".into(),
+                    version: "1.2".into(),
+                    attributes: vec![str_attr("scope.attr", "v")],
+                    ..Default::default()
+                },
+                record: LogRecord::default(),
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "otel.scope.name": "S",
+                    "otel.scope.version": "1.2",
+                    "scope.attr": "v",
+                }),
+            },
+            Case {
+                name: "a status attribute beats severity text and number",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    severity_number: 17,
+                    severity_text: "Error".into(),
+                    attributes: vec![str_attr("status", "WARN")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "WARN",
+                    "otel.scope.name": "x",
+                    "otel.severity_number": "17",
+                    "otel.severity_text": "Error",
+                }),
+            },
+            Case {
+                name: "maps nested past the depth limit become a JSON string",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    attributes: vec![
+                        (1..=9)
+                            .rev()
+                            .fold(map_attr("l10", vec![str_attr("leaf", "x")]), |inner, i| {
+                                map_attr(&format!("l{i}"), vec![inner])
+                            }),
+                    ],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "l1.l2.l3.l4.l5.l6.l7.l8.l9.l10": "{\"leaf\":\"x\"}",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
+                name: "missing values become empty strings",
+                resource: vec![KeyValue {
+                    key: "res_empty".into(),
+                    value: None,
+                    ..Default::default()
+                }],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    attributes: vec![KeyValue {
+                        key: "empty".into(),
+                        value: None,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "empty": "",
+                    "otel.scope.name": "x",
+                    "res_empty": "",
+                }),
+            },
+            Case {
+                name: "all-zero trace and span ids are ignored",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    trace_id: vec![0; 16],
+                    span_id: vec![0; 8],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "otel.scope.name": "x",
+                }),
+            },
+        ];
+        for case in cases {
+            let entries = translate(&request(case.resource, case.scope, case.record), NOW_MS);
+            assert_eq!(entries.len(), 1, "{}", case.name);
+            let got = serde_json::to_value(&entries[0]).expect("serialize entry");
+            assert_eq!(got, case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn translate_gives_each_record_its_resource_and_scope() {
+        let record = |text: &str| LogRecord {
+            body: body(text),
+            ..Default::default()
+        };
+        let scope = |name: &str, log_records: Vec<LogRecord>| ScopeLogs {
+            scope: Some(InstrumentationScope {
+                name: name.into(),
+                ..Default::default()
+            }),
+            log_records,
+            ..Default::default()
+        };
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![str_attr("r", "1")],
+                    ..Default::default()
+                }),
+                scope_logs: vec![
+                    scope("S1", vec![record("a")]),
+                    scope("S2", vec![record("b"), record("c")]),
+                ],
+                ..Default::default()
+            }],
+        };
+        let got: Vec<(String, Value, Value)> = translate(&request, NOW_MS)
+            .into_iter()
+            .map(|e| {
+                (
+                    e.message,
+                    e.attributes["r"].clone(),
+                    e.attributes["otel.scope.name"].clone(),
+                )
+            })
+            .collect();
+        let want = vec![
+            ("a".to_string(), json!("1"), json!("S1")),
+            ("b".to_string(), json!("1"), json!("S2")),
+            ("c".to_string(), json!("1"), json!("S2")),
+        ];
+        assert_eq!(got, want);
+    }
 }
