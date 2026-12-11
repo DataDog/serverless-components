@@ -3,16 +3,40 @@
 
 //! OTLP logs receiver.
 //!
-//! This module maps OTLP log records to Datadog intake entries.
+//! This module receives OTLP log records over gRPC and maps them to Datadog intake entries.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
+    LogsService, LogsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{
+    MetricsService, MetricsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::{
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{
+    TraceService, TraceServiceServer,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use serde_json::{Map, Value};
-use tracing::debug;
+use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
+use tonic::{Request, Response, Status};
+use tracing::{debug, error};
 
+use crate::aggregator::AggregatorHandle;
 use crate::intake_entry::IntakeEntry;
 
 // OTEL* constants specify the keys of the attributes that will be used to preserve the original OpenTelemetry logs attributes
@@ -31,7 +55,7 @@ const DD_SPAN_ID: &str = "dd.span_id";
 /// Nested maps deeper than this are kept as a JSON string
 const MAX_FLATTEN_DEPTH: usize = 10;
 
-/// Attribute names that would duplicate a typed IntakeEntry field when flattened into the JSON object.
+/// Attribute names that would duplicate a typed IntakeEntry field when flattened into the JSON object
 const RESERVED_KEYS: [&str; 7] = [
     "message",
     "timestamp",
@@ -42,7 +66,7 @@ const RESERVED_KEYS: [&str; 7] = [
     "status",
 ];
 
-/// An attribute whose value is missing.
+/// An attribute whose value is missing
 static EMPTY_VALUE: AnyValue = AnyValue { value: None };
 
 fn value_of(kv: &KeyValue) -> &AnyValue {
@@ -94,6 +118,10 @@ fn as_raw(value: &AnyValue) -> Value {
         Some(any_value::Value::StringValue(s)) => Value::String(s.clone()),
         Some(any_value::Value::BoolValue(b)) => Value::Bool(*b),
         Some(any_value::Value::IntValue(i)) => Value::from(*i),
+        // NaN and infinities have no JSON number form, so keep them as the text `as_string` gives.
+        Some(any_value::Value::DoubleValue(d)) if !d.is_finite() => {
+            Value::String(double_as_string(*d))
+        }
         Some(any_value::Value::DoubleValue(d)) => {
             if d.is_finite() && d.fract() == 0.0 && d.abs() < 1e15 {
                 Value::from(*d as i64)
@@ -131,7 +159,6 @@ fn as_string(value: &AnyValue) -> String {
 }
 
 /// Maps become dotted keys (`a.b`), arrays stay arrays; an array element that is a map stays an object. Bytes and maps past the depth limit become strings.
-/// (bytes, maps past the depth limit) become strings.
 fn flatten_attribute(key: &str, value: &AnyValue, depth: usize) -> Map<String, Value> {
     let mut result = Map::new();
     match value.value.as_ref() {
@@ -207,7 +234,7 @@ fn low_u64(bytes: &[u8]) -> u64 {
 /// - Resource attributes do not become tags.
 /// - The time is the typed timestamp field (ms); the ns value is kept as otel.timestamp.
 /// - An empty status becomes info.
-/// - Attributes named like a typed field become `otel.<name>``, or are dropped if that name is taken.
+/// - Attributes named like a typed field become `otel.<name>`, or are dropped if that name is taken.
 fn transform(
     record: &LogRecord,
     resource_attrs: &[KeyValue],
@@ -385,9 +412,101 @@ pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeE
     entries
 }
 
+/// Receives OTLP log exports and queues them on the aggregator.
+struct LogsReceiver {
+    handle: AggregatorHandle,
+}
+
+#[tonic::async_trait]
+impl LogsService for LogsReceiver {
+    async fn export(
+        &self,
+        request: Request<ExportLogsServiceRequest>,
+    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
+        let entries = translate(request.get_ref(), now_ms());
+        let count = entries.len();
+        self.handle.insert_batch(entries).map_err(|e| {
+            error!("OTLP logs server: failed to insert {count} log entries: {e}");
+            Status::unavailable(e)
+        })?;
+        Ok(Response::new(ExportLogsServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+/// Accepts trace and metric exports and drops them, so the host's exporters see success.
+struct Discard;
+
+#[tonic::async_trait]
+impl TraceService for Discard {
+    async fn export(
+        &self,
+        _request: Request<ExportTraceServiceRequest>,
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        Ok(Response::new(ExportTraceServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl MetricsService for Discard {
+    async fn export(
+        &self,
+        _request: Request<ExportMetricsServiceRequest>,
+    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        Ok(Response::new(ExportMetricsServiceResponse {
+            partial_success: None,
+        }))
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// OTLP/gRPC server on `127.0.0.1` that sends received logs to the aggregator.
+pub struct OtlpLogsServer {
+    incoming: TcpIncoming,
+    handle: AggregatorHandle,
+}
+
+impl OtlpLogsServer {
+    /// Binds `127.0.0.1:<port>`, or returns an error if the port is in use.
+    pub fn bind(port: u16, handle: AggregatorHandle) -> std::io::Result<Self> {
+        let incoming = TcpIncoming::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        Ok(Self { incoming, handle })
+    }
+
+    /// The address the server is bound to
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.incoming.local_addr()
+    }
+
+    /// Serves OTLP exports until the process exits. Logs an error and returns if the server fails.
+    pub async fn serve(self) {
+        let result = Server::builder()
+            .add_service(LogsServiceServer::new(LogsReceiver {
+                handle: self.handle,
+            }))
+            .add_service(TraceServiceServer::new(Discard))
+            .add_service(MetricsServiceServer::new(Discard))
+            .serve_with_incoming(self.incoming)
+            .await;
+        if let Err(e) = result {
+            error!("OTLP logs server stopped: {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aggregator::AggregatorService;
+    use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
     use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::resource::v1::Resource;
@@ -876,5 +995,34 @@ mod tests {
             ("c".to_string(), json!("1"), json!("S2")),
         ];
         assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn grpc_export_reaches_the_aggregator() {
+        let (service, handle) = AggregatorService::new();
+        tokio::spawn(service.run());
+        let server = OtlpLogsServer::bind(0, handle.clone()).expect("bind");
+        let addr = server.local_addr().expect("local addr");
+        tokio::spawn(server.serve());
+
+        let mut client = LogsServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect");
+        let record = LogRecord {
+            severity_text: "Warning".into(),
+            body: body("over grpc"),
+            ..Default::default()
+        };
+        client
+            .export(request(vec![], named_scope("x"), record))
+            .await
+            .expect("export");
+
+        let batches = handle.get_batches().await.expect("batches");
+        assert_eq!(batches.len(), 1);
+        let entries: Vec<Value> = serde_json::from_slice(&batches[0]).expect("json");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["message"], "over grpc");
+        assert_eq!(entries[0]["status"], "Warning");
     }
 }
