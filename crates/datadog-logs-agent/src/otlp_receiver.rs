@@ -403,9 +403,33 @@ pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeE
     entries
 }
 
+/// Fields that every forwarded entry gets
+#[derive(Clone, Debug, Default)]
+pub struct BaseFields {
+    pub service: Option<String>,
+    pub hostname: Option<String>,
+    pub source: Option<String>,
+    /// Comma-separated key:value tags
+    pub tags: Option<String>,
+}
+
+impl BaseFields {
+    fn apply(&self, entry: &mut IntakeEntry) {
+        entry.service.clone_from(&self.service);
+        entry.hostname.clone_from(&self.hostname);
+        entry.ddsource.clone_from(&self.source);
+        entry.ddtags = match (&self.tags, entry.ddtags.take()) {
+            (Some(base), Some(own)) if !own.is_empty() => Some(format!("{base},{own}")),
+            (Some(base), _) => Some(base.clone()),
+            (None, own) => own,
+        };
+    }
+}
+
 /// Receives OTLP log exports and queues them on the aggregator.
 struct LogsReceiver {
     handle: AggregatorHandle,
+    base: BaseFields,
 }
 
 #[tonic::async_trait]
@@ -414,7 +438,10 @@ impl LogsService for LogsReceiver {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let entries = translate(request.get_ref(), now_ms());
+        let mut entries = translate(request.get_ref(), now_ms());
+        for entry in &mut entries {
+            self.base.apply(entry);
+        }
         let count = entries.len();
         self.handle.insert_batch(entries).map_err(|e| {
             error!("OTLP logs server: failed to insert {count} log entries: {e}");
@@ -463,13 +490,18 @@ fn now_ms() -> i64 {
 pub struct OtlpLogsServer {
     incoming: TcpIncoming,
     handle: AggregatorHandle,
+    base: BaseFields,
 }
 
 impl OtlpLogsServer {
     /// Binds `127.0.0.1:<port>`, or returns an error if the port is in use.
-    pub fn bind(port: u16, handle: AggregatorHandle) -> std::io::Result<Self> {
+    pub fn bind(port: u16, handle: AggregatorHandle, base: BaseFields) -> std::io::Result<Self> {
         let incoming = TcpIncoming::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
-        Ok(Self { incoming, handle })
+        Ok(Self {
+            incoming,
+            handle,
+            base,
+        })
     }
 
     /// The address the server is bound to
@@ -482,6 +514,7 @@ impl OtlpLogsServer {
         let result = Server::builder()
             .add_service(LogsServiceServer::new(LogsReceiver {
                 handle: self.handle,
+                base: self.base,
             }))
             .add_service(TraceServiceServer::new(Discard))
             .add_service(MetricsServiceServer::new(Discard))
@@ -988,11 +1021,55 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    #[test]
+    fn base_fields_apply_table() {
+        let tags = |t: &str| BaseFields {
+            tags: Some(t.into()),
+            ..Default::default()
+        };
+        // (base, the entry's own ddtags, expected ddtags)
+        let cases = [
+            (tags("a:1,b:2"), None, Some("a:1,b:2")),
+            (tags("a:1,b:2"), Some(""), Some("a:1,b:2")),
+            (tags("a:1,b:2"), Some("c:3"), Some("a:1,b:2,c:3")),
+            (BaseFields::default(), Some("c:3"), Some("c:3")),
+            (BaseFields::default(), None, None),
+        ];
+        for (base, own, expected) in cases {
+            let mut entry = IntakeEntry::from_message("m", 1);
+            entry.ddtags = own.map(String::from);
+            base.apply(&mut entry);
+            assert_eq!(
+                entry.ddtags.as_deref(),
+                expected,
+                "base {:?}, own {own:?}",
+                base.tags
+            );
+        }
+
+        let base = BaseFields {
+            service: Some("svc".into()),
+            hostname: Some("host".into()),
+            source: Some("azurefunction".into()),
+            tags: None,
+        };
+        let mut entry = IntakeEntry::from_message("m", 1);
+        base.apply(&mut entry);
+        assert_eq!(entry.service.as_deref(), Some("svc"));
+        assert_eq!(entry.hostname.as_deref(), Some("host"));
+        assert_eq!(entry.ddsource.as_deref(), Some("azurefunction"));
+    }
+
     #[tokio::test]
     async fn grpc_export_reaches_the_aggregator() {
         let (service, handle) = AggregatorService::new();
         tokio::spawn(service.run());
-        let server = OtlpLogsServer::bind(0, handle.clone()).expect("bind");
+        let base = BaseFields {
+            service: Some("svc".into()),
+            tags: Some("env:test".into()),
+            ..Default::default()
+        };
+        let server = OtlpLogsServer::bind(0, handle.clone(), base).expect("bind");
         let addr = server.local_addr().expect("local addr");
         tokio::spawn(server.serve());
 
@@ -1015,5 +1092,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["message"], "over grpc");
         assert_eq!(entries[0]["status"], "Warning");
+        assert_eq!(entries[0]["service"], "svc");
+        assert_eq!(entries[0]["ddtags"], "env:test");
     }
 }

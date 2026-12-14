@@ -15,6 +15,7 @@ datadog-logs-agent = { path = "../datadog-logs-agent" }
 datadog-metrics-collector = { path = "../datadog-metrics-collector" }
 metadata = { path = "../metadata" }
 datadog-trace-agent = { path = "../datadog-trace-agent" }
+libdd-common.workspace = true
 libdd-trace-utils = { workspace = true, features = ["https"] }
 datadog-fips = { path = "../datadog-fips", default-features = false }
 dogstatsd = { path = "../dogstatsd", default-features = true }
