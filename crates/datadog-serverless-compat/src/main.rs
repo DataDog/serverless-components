@@ -692,6 +692,17 @@ fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
     }
 }
 
+/// The log source for application logs depending on the app runtime
+fn app_source(worker_runtime: &str) -> Option<&'static str> {
+    match worker_runtime {
+        "python" => Some("python"),
+        "node" => Some("nodejs"),
+        "java" => Some("java"),
+        "dotnet-isolated" => Some("csharp"),
+        _ => None,
+    }
+}
+
 /// Builds the fields every Azure Functions log entry gets
 fn azure_log_base_fields(
     aas_tags: &[(&str, &str)],
@@ -723,6 +734,10 @@ fn azure_log_base_fields(
         service,
         hostname: Some(String::new()),
         source: Some("azurefunction".to_string()),
+        app_source: non_empty("FUNCTIONS_WORKER_RUNTIME")
+            .as_deref()
+            .and_then(app_source)
+            .map(String::from),
         tags: (!tags.is_empty()).then(|| tags.join(",")),
     }
 }
@@ -993,14 +1008,30 @@ mod otlp_port_tests {
 
 #[cfg(test)]
 mod azure_log_base_fields_tests {
-    use super::azure_log_base_fields;
+    use super::{app_source, azure_log_base_fields};
 
     struct Case {
         name: &'static str,
         aas_tags: &'static [(&'static str, &'static str)],
         env: &'static [(&'static str, &'static str)],
         service: Option<&'static str>,
+        app_source: Option<&'static str>,
         tags: Option<&'static str>,
+    }
+
+    #[test]
+    fn test_app_source() {
+        let cases = [
+            ("python", Some("python")),
+            ("node", Some("nodejs")),
+            ("java", Some("java")),
+            ("dotnet-isolated", Some("csharp")),
+            ("powershell", None),
+            ("", None),
+        ];
+        for (runtime, expected) in cases {
+            assert_eq!(app_source(runtime), expected, "runtime {runtime:?}");
+        }
     }
 
     #[test]
@@ -1020,8 +1051,10 @@ mod azure_log_base_fields_tests {
                     ("DD_ENV", "prod"),
                     ("DD_VERSION", "1.2"),
                     ("DD_SERVERLESS_COMPAT_VERSION", "0.9"),
+                    ("FUNCTIONS_WORKER_RUNTIME", "node"),
                 ],
                 service: Some("svc"),
+                app_source: Some("nodejs"),
                 tags: Some(
                     "aas.resource.id:/subscriptions/s/resourcegroups/rg,aas.site.name:app,\
                      env:prod,version:1.2,service:svc,_dd.serverless_compat_version:0.9",
@@ -1032,6 +1065,7 @@ mod azure_log_base_fields_tests {
                 aas_tags: &[],
                 env: &[("WEBSITE_SITE_NAME", "site"), ("DD_ENV", "")],
                 service: Some("site"),
+                app_source: None,
                 tags: Some("service:site"),
             },
             Case {
@@ -1039,6 +1073,7 @@ mod azure_log_base_fields_tests {
                 aas_tags: &[],
                 env: &[],
                 service: None,
+                app_source: None,
                 tags: None,
             },
         ];
@@ -1053,6 +1088,12 @@ mod azure_log_base_fields_tests {
                 base.service.as_deref(),
                 case.service,
                 "{}: service",
+                case.name
+            );
+            assert_eq!(
+                base.app_source.as_deref(),
+                case.app_source,
+                "{}: app_source",
                 case.name
             );
             assert_eq!(base.tags.as_deref(), case.tags, "{}: tags", case.name);

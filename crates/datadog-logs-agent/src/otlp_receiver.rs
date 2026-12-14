@@ -403,6 +403,14 @@ pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeE
     entries
 }
 
+/// Host category of worker stdout/stderr lines relayed by the Functions host
+const CONSOLE_SCOPE: &str = "Host.Function.Console";
+
+/// Whether a scope is the Functions host's category for application logs
+fn is_app_log_scope(scope: &str) -> bool {
+    scope == CONSOLE_SCOPE || (scope.starts_with("Function.") && scope.ends_with(".User"))
+}
+
 /// Fields that every forwarded entry gets
 #[derive(Clone, Debug, Default)]
 pub struct BaseFields {
@@ -411,6 +419,8 @@ pub struct BaseFields {
     pub source: Option<String>,
     /// Comma-separated key:value tags
     pub tags: Option<String>,
+    /// Source for application logs
+    pub app_source: Option<String>,
 }
 
 impl BaseFields {
@@ -418,6 +428,17 @@ impl BaseFields {
         entry.service.clone_from(&self.service);
         entry.hostname.clone_from(&self.hostname);
         entry.ddsource.clone_from(&self.source);
+        let scope = entry
+            .attributes
+            .get(OTEL_SCOPE_NAME)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        entry.ddsource = if is_app_log_scope(scope) {
+            self.app_source.as_ref().or(self.source.as_ref())
+        } else {
+            self.source.as_ref()
+        }
+        .cloned();
         entry.ddtags = match (&self.tags, entry.ddtags.take()) {
             (Some(base), Some(own)) if !own.is_empty() => Some(format!("{base},{own}")),
             (Some(base), _) => Some(base.clone()),
@@ -1052,12 +1073,50 @@ mod tests {
             hostname: Some("host".into()),
             source: Some("azurefunction".into()),
             tags: None,
+            app_source: None,
         };
         let mut entry = IntakeEntry::from_message("m", 1);
         base.apply(&mut entry);
         assert_eq!(entry.service.as_deref(), Some("svc"));
         assert_eq!(entry.hostname.as_deref(), Some("host"));
         assert_eq!(entry.ddsource.as_deref(), Some("azurefunction"));
+    }
+
+    #[test]
+    fn base_fields_source_table() {
+        let base = BaseFields {
+            source: Some("azurefunction".into()),
+            app_source: Some("python".into()),
+            ..Default::default()
+        };
+        let no_app_source = BaseFields {
+            app_source: None,
+            ..base.clone()
+        };
+        // (base, scope, expected source)
+        let cases = [
+            (&base, Some(CONSOLE_SCOPE), "python"),
+            (&base, Some("Function.hello.User"), "python"),
+            (&base, Some("Function.hello"), "azurefunction"),
+            (&base, Some("Host.Startup"), "azurefunction"),
+            (&base, None, "azurefunction"),
+            (&no_app_source, Some(CONSOLE_SCOPE), "azurefunction"),
+        ];
+        for (base, scope, expected) in cases {
+            let mut entry = IntakeEntry::from_message("m", 1);
+            if let Some(scope) = scope {
+                entry
+                    .attributes
+                    .insert(OTEL_SCOPE_NAME.into(), scope.into());
+            }
+            base.apply(&mut entry);
+            assert_eq!(
+                entry.ddsource.as_deref(),
+                Some(expected),
+                "scope {scope:?}, app_source {:?}",
+                base.app_source
+            );
+        }
     }
 
     #[tokio::test]
