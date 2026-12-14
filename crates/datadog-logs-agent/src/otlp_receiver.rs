@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP logs receiver.
+//! OTLP logs gRPC server and mapping.
 //!
 //! This module receives OTLP log records over gRPC and maps them to Datadog intake entries.
 
@@ -285,16 +285,7 @@ fn transform(
     }
 
     for kv in resource_attrs {
-        let value = value_of(kv);
-        match kv.key.as_str() {
-            // "hostname" and "service" are reserved keywords; prefix them so they aren't overwritten
-            "hostname" | "service" => {
-                attrs.insert(format!("otel.{}", kv.key), as_string(value).into());
-            }
-            _ => {
-                attrs.insert(kv.key.clone(), as_string(value).into());
-            }
-        }
+        attrs.insert(kv.key.clone(), as_string(value_of(kv)).into());
     }
 
     // The instrumentation scope's Name/Version are canonical but processed last, so only fill them in if a log or resource attribute hasn't already set otel.scope.name/version
