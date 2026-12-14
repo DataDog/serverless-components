@@ -34,6 +34,7 @@ use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use datadog_logs_agent::{
     AggregatorHandle as LogAggregatorHandle, AggregatorService as LogAggregatorService,
     Destination as LogDestination, LogFlusher, LogFlusherConfig, LogServer, LogServerConfig,
+    otlp_receiver::OtlpLogsServer,
 };
 use dogstatsd::{
     aggregator::{AggregatorHandle, AggregatorService},
@@ -317,7 +318,26 @@ pub async fn main() {
     let (log_flusher, _log_aggregator_handle): (Option<LogFlusher>, Option<LogAggregatorHandle>) =
         if dd_logs_enabled {
             debug!("Starting log agent");
-            match start_log_agent(dd_api_key, https_proxy, dd_logs_port) {
+            let otlp_logs_port = if env_type == EnvironmentType::AzureFunction {
+                match env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
+                    Ok(endpoint) => local_otlp_port(&endpoint)
+                        .map_err(|reason| {
+                            warn!(
+                                "OTEL_EXPORTER_OTLP_ENDPOINT cannot be used for the OTLP logs server: {reason}
+                            ")
+                        })
+                        .ok(),
+                    Err(_) => {
+                        warn!(
+                            "OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure Functions host logs will not be forwarded"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match start_log_agent(dd_api_key, https_proxy, dd_logs_port, otlp_logs_port) {
                 Some((flusher, handle)) => {
                     info!("log agent started");
                     (Some(flusher), Some(handle))
@@ -507,6 +527,7 @@ fn start_log_agent(
     dd_api_key: Option<String>,
     https_proxy: Option<String>,
     logs_port: u16,
+    otlp_port: Option<u16>,
 ) -> Option<(LogFlusher, LogAggregatorHandle)> {
     let Some(api_key) = dd_api_key else {
         error!("DD_API_KEY not set, log agent disabled");
@@ -515,6 +536,21 @@ fn start_log_agent(
 
     let (service, handle): (LogAggregatorService, LogAggregatorHandle) =
         LogAggregatorService::new();
+
+    let otlp_server = match otlp_port {
+        Some(port) => match OtlpLogsServer::bind(port, handle.clone()) {
+            Ok(server) => Some(server),
+            Err(e) => {
+                error!(
+                    "failed to bind OTLP logs port {port}, log agent disabled: {e}. \
+                    Set a different port in OTEL_EXPORTER_OTLP_ENDPOINT"
+                );
+                return None;
+            }
+        },
+        None => None,
+    };
+
     tokio::spawn(service.run());
 
     let client = create_reqwest_client_builder()
@@ -576,6 +612,13 @@ fn start_log_agent(
     tokio::spawn(server.serve());
     info!("log server listening on {AGENT_HOST}:{logs_port}");
 
+    if let Some(server) = otlp_server {
+        if let Ok(addr) = server.local_addr() {
+            info!("OTLP logs server listening on {addr}");
+        }
+        tokio::spawn(server.serve());
+    }
+
     let flusher = LogFlusher::new(config, client, handle.clone());
     Some((flusher, handle))
 }
@@ -627,6 +670,21 @@ fn decide_metrics_components(
     }
 }
 
+/// Chooses the port of the OTLP logs server from the Functions host's OTEL_EXPORTER_OTLP_ENDPOINT.
+fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "endpoint is not a valid URL")?;
+    if url.scheme() != "http" {
+        return Err("endpoint scheme is not http");
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+        return Err("endpoint host is not 127.0.0.1 or localhost");
+    }
+    match url.port() {
+        Some(port) if port != 0 => Ok(port),
+        _ => Err("endpoint has no port, or port 0 or 80"),
+    }
+}
+
 #[cfg(test)]
 mod log_agent_integration_tests {
     use datadog_logs_agent::{AggregatorService, IntakeEntry, LogServer, LogServerConfig};
@@ -670,7 +728,7 @@ mod log_agent_integration_tests {
             std::env::set_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_ENABLED", "true");
             std::env::set_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_URL", "");
         }
-        let result = start_log_agent(Some("test-key".to_string()), None, 0);
+        let result = start_log_agent(Some("test-key".to_string()), None, 0, None);
         // SAFETY: test-only cleanup.
         unsafe {
             std::env::remove_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_ENABLED");
@@ -843,6 +901,36 @@ mod dogstatsd_port_tests {
                 decide_dogstatsd_port(*has_pipe, *configured_port),
                 *expected,
                 "case (has_pipe={has_pipe}, DD_DOGSTATSD_PORT={configured_port:?})"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod otlp_port_tests {
+    use super::local_otlp_port;
+
+    #[test]
+    fn test_local_otlp_port() {
+        let cases: &[(&str, Option<u16>)] = &[
+            ("http://127.0.0.1:4317", Some(4317)),
+            ("http://localhost:4318", Some(4318)),
+            // No port: the host's exporter would use the scheme default, which we cannot serve
+            ("http://127.0.0.1", None),
+            ("http://127.0.0.1:80", None),
+            // Port 0 would bind a random port that nobody knows
+            ("http://127.0.0.1:0", None),
+            ("not a url", None),
+            ("http://collector:4317", None),
+            // The server does not serve TLS
+            ("https://127.0.0.1:4317", None),
+        ];
+
+        for (endpoint, expected) in cases {
+            assert_eq!(
+                local_otlp_port(endpoint).ok(),
+                *expected,
+                "case OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?}"
             );
         }
     }
