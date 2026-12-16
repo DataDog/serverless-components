@@ -243,6 +243,7 @@ fn transform(
     resource_attrs: &[KeyValue],
     scope: Option<&InstrumentationScope>,
     now_ms: i64,
+    base: &BaseFields,
 ) -> IntakeEntry {
     let mut attrs = Map::new();
     let mut message = String::new();
@@ -378,20 +379,37 @@ fn transform(
         }
     }
 
+    let scope_name = attrs
+        .get(OTEL_SCOPE_NAME)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let ddsource = base.source_for(scope_name);
+    // Intake's agent-json parser drops every root key except the typed fields, but extracts the attributes of a JSON message
+    let message = if attrs.is_empty() {
+        message
+    } else {
+        attrs.insert("message".into(), message.into());
+        Value::Object(attrs).to_string()
+    };
+
     IntakeEntry {
         message,
         timestamp,
-        hostname: None,
-        service: None,
-        ddsource: None,
-        ddtags,
+        hostname: base.hostname.clone(),
+        service: base.service.clone(),
+        ddsource,
+        ddtags: base.tags_with(ddtags),
         status: Some(status),
-        attributes: attrs,
+        attributes: Map::new(),
     }
 }
 
-/// Maps every log record in the request. Records with no time get `now_ms` (Unix ms).
-pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeEntry> {
+/// Maps every log record in the request, adds base metadata, and builds the nested message. Records with no time get `now_ms` (Unix ms).
+pub fn translate(
+    request: &ExportLogsServiceRequest,
+    now_ms: i64,
+    base: &BaseFields,
+) -> Vec<IntakeEntry> {
     let mut entries = Vec::new();
     for resource_logs in &request.resource_logs {
         let resource_attrs = resource_logs
@@ -405,6 +423,7 @@ pub fn translate(request: &ExportLogsServiceRequest, now_ms: i64) -> Vec<IntakeE
                     resource_attrs,
                     scope_logs.scope.as_ref(),
                     now_ms,
+                    base,
                 ));
             }
         }
@@ -433,35 +452,22 @@ pub struct BaseFields {
 }
 
 impl BaseFields {
-    fn apply(&self, entry: &mut IntakeEntry) {
-        entry.service.clone_from(&self.service);
-        entry.hostname.clone_from(&self.hostname);
-        let scope = entry
-            .attributes
-            .get(OTEL_SCOPE_NAME)
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        entry.ddsource = if is_app_log_scope(scope) {
+    fn source_for(&self, scope: &str) -> Option<String> {
+        if is_app_log_scope(scope) {
             self.app_source.as_ref().or(self.source.as_ref())
         } else {
             self.source.as_ref()
         }
-        .cloned();
-        entry.ddtags = match (&self.tags, entry.ddtags.take()) {
+        .cloned()
+    }
+
+    fn tags_with(&self, own: Option<String>) -> Option<String> {
+        match (&self.tags, own) {
             (Some(base), Some(own)) if !own.is_empty() => Some(format!("{base},{own}")),
             (Some(base), _) => Some(base.clone()),
             (None, own) => own,
-        };
+        }
     }
-}
-
-fn nest_attributes(entry: &mut IntakeEntry) {
-    if entry.attributes.is_empty() {
-        return;
-    }
-    let mut body = std::mem::take(&mut entry.attributes);
-    body.insert("message".into(), std::mem::take(&mut entry.message).into());
-    entry.message = Value::Object(body).to_string()
 }
 
 /// Receives OTLP log exports and queues them on the aggregator.
@@ -476,11 +482,7 @@ impl LogsService for LogsReceiver {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let mut entries = translate(request.get_ref(), now_ms());
-        for entry in &mut entries {
-            self.base.apply(entry);
-            nest_attributes(entry);
-        }
+        let entries = translate(request.get_ref(), now_ms(), &self.base);
         let count = entries.len();
         self.handle.insert_batch(entries).map_err(|e| {
             error!("OTLP logs server: failed to insert {count} log entries: {e}");
@@ -680,6 +682,15 @@ mod tests {
         }
     }
 
+    /// The entry with the keys of its nested message at the root
+    fn flat(entry: &IntakeEntry) -> Value {
+        let mut got = serde_json::to_value(entry).expect("serialize entry");
+        if let Ok(Value::Object(inner)) = serde_json::from_str::<Value>(&entry.message) {
+            got.as_object_mut().expect("object").extend(inner);
+        }
+        got
+    }
+
     #[test]
     fn translate_table() {
         struct Case {
@@ -873,6 +884,21 @@ mod tests {
                 }),
             },
             Case {
+                name: "a message that is itself JSON stays a string inside the nested message",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    body: body(r#"{"x":1}"#),
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": r#"{"x":1}"#,
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
                 name: "observed time is used when the record has no time",
                 resource: vec![],
                 scope: named_scope("x"),
@@ -1009,10 +1035,13 @@ mod tests {
             },
         ];
         for case in cases {
-            let entries = translate(&request(case.resource, case.scope, case.record), NOW_MS);
+            let entries = translate(
+                &request(case.resource, case.scope, case.record),
+                NOW_MS,
+                &BaseFields::default(),
+            );
             assert_eq!(entries.len(), 1, "{}", case.name);
-            let got = serde_json::to_value(&entries[0]).expect("serialize entry");
-            assert_eq!(got, case.want, "{}", case.name);
+            assert_eq!(flat(&entries[0]), case.want, "{}", case.name);
         }
     }
 
@@ -1043,26 +1072,38 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let got: Vec<(String, Value, Value)> = translate(&request, NOW_MS)
-            .into_iter()
+        let got: Vec<(Value, Value, Value)> = translate(&request, NOW_MS, &BaseFields::default())
+            .iter()
             .map(|e| {
+                let e = flat(e);
                 (
-                    e.message,
-                    e.attributes["r"].clone(),
-                    e.attributes["otel.scope.name"].clone(),
+                    e["message"].clone(),
+                    e["r"].clone(),
+                    e["otel.scope.name"].clone(),
                 )
             })
             .collect();
         let want = vec![
-            ("a".to_string(), json!("1"), json!("S1")),
-            ("b".to_string(), json!("1"), json!("S2")),
-            ("c".to_string(), json!("1"), json!("S2")),
+            (json!("a"), json!("1"), json!("S1")),
+            (json!("b"), json!("1"), json!("S2")),
+            (json!("c"), json!("1"), json!("S2")),
         ];
         assert_eq!(got, want);
     }
 
     #[test]
-    fn base_fields_apply_table() {
+    fn translate_keeps_a_message_without_attributes_plain() {
+        let record = LogRecord {
+            body: body("plain"),
+            ..Default::default()
+        };
+        let request = request(vec![], InstrumentationScope::default(), record);
+        let entries = translate(&request, NOW_MS, &BaseFields::default());
+        assert_eq!(entries[0].message, "plain");
+    }
+
+    #[test]
+    fn base_fields_tags_with_table() {
         let tags = |t: &str| BaseFields {
             tags: Some(t.into()),
             ..Default::default()
@@ -1076,29 +1117,13 @@ mod tests {
             (BaseFields::default(), None, None),
         ];
         for (base, own, expected) in cases {
-            let mut entry = IntakeEntry::from_message("m", 1);
-            entry.ddtags = own.map(String::from);
-            base.apply(&mut entry);
             assert_eq!(
-                entry.ddtags.as_deref(),
+                base.tags_with(own.map(String::from)).as_deref(),
                 expected,
                 "base {:?}, own {own:?}",
                 base.tags
             );
         }
-
-        let base = BaseFields {
-            service: Some("svc".into()),
-            hostname: Some("host".into()),
-            source: Some("azurefunction".into()),
-            tags: None,
-            app_source: None,
-        };
-        let mut entry = IntakeEntry::from_message("m", 1);
-        base.apply(&mut entry);
-        assert_eq!(entry.service.as_deref(), Some("svc"));
-        assert_eq!(entry.hostname.as_deref(), Some("host"));
-        assert_eq!(entry.ddsource.as_deref(), Some("azurefunction"));
     }
 
     #[test]
@@ -1114,59 +1139,20 @@ mod tests {
         };
         // (base, scope, expected source)
         let cases = [
-            (&base, Some(CONSOLE_SCOPE), "python"),
-            (&base, Some("Function.hello.User"), "python"),
-            (&base, Some("Function.hello"), "azurefunction"),
-            (&base, Some("Host.Startup"), "azurefunction"),
-            (&base, None, "azurefunction"),
-            (&no_app_source, Some(CONSOLE_SCOPE), "azurefunction"),
+            (&base, CONSOLE_SCOPE, "python"),
+            (&base, "Function.hello.User", "python"),
+            (&base, "Function.hello", "azurefunction"),
+            (&base, "Host.Startup", "azurefunction"),
+            (&base, "", "azurefunction"),
+            (&no_app_source, CONSOLE_SCOPE, "azurefunction"),
         ];
         for (base, scope, expected) in cases {
-            let mut entry = IntakeEntry::from_message("m", 1);
-            if let Some(scope) = scope {
-                entry
-                    .attributes
-                    .insert(OTEL_SCOPE_NAME.into(), scope.into());
-            }
-            base.apply(&mut entry);
             assert_eq!(
-                entry.ddsource.as_deref(),
+                base.source_for(scope).as_deref(),
                 Some(expected),
                 "scope {scope:?}, app_source {:?}",
                 base.app_source
             );
-        }
-    }
-
-    #[test]
-    fn nest_attributes_table() {
-        // (message, attributes, the message after nesting; None when it stays as it was)
-        let cases = [
-            ("m", json!({}), None),
-            (
-                "m",
-                json!({"a": "1"}),
-                Some(json!({"message": "m", "a": "1"})),
-            ),
-            (
-                r#"{"x":1}"#,
-                json!({"a": "1"}),
-                Some(json!({"message": r#"{"x":1}"#, "a": "1"})),
-            ),
-        ];
-        for (message, attributes, want) in cases {
-            let mut entry = IntakeEntry::from_message(message, 1);
-            entry.attributes = attributes.as_object().expect("object").clone();
-            nest_attributes(&mut entry);
-            assert!(entry.attributes.is_empty(), "message {message:?}");
-            match want {
-                None => assert_eq!(entry.message, message),
-                Some(want) => assert_eq!(
-                    serde_json::from_str::<Value>(&entry.message).expect("json"),
-                    want,
-                    "message {message:?}"
-                ),
-            }
         }
     }
 
@@ -1176,6 +1162,7 @@ mod tests {
         tokio::spawn(service.run());
         let base = BaseFields {
             service: Some("svc".into()),
+            hostname: Some(String::new()),
             tags: Some("env:test".into()),
             ..Default::default()
         };
@@ -1207,6 +1194,7 @@ mod tests {
         assert_eq!(message["otel.scope.name"], "x");
         assert_eq!(entries[0]["status"], "Warning");
         assert_eq!(entries[0]["service"], "svc");
+        assert_eq!(entries[0]["hostname"], "");
         assert_eq!(entries[0]["ddtags"], "env:test");
     }
 }
