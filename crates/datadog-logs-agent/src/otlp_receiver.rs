@@ -66,6 +66,9 @@ const RESERVED_KEYS: [&str; 7] = [
     "status",
 ];
 
+/// Resource attribute prefixes that are not copied onto the entry
+const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
+
 /// An attribute whose value is missing
 static EMPTY_VALUE: AnyValue = AnyValue { value: None };
 
@@ -285,6 +288,12 @@ fn transform(
     }
 
     for kv in resource_attrs {
+        if SKIPPED_RESOURCE_PREFIXES
+            .iter()
+            .any(|prefix| kv.key.starts_with(prefix))
+        {
+            continue;
+        }
         attrs.insert(kv.key.clone(), as_string(value_of(kv)).into());
     }
 
@@ -427,7 +436,6 @@ impl BaseFields {
     fn apply(&self, entry: &mut IntakeEntry) {
         entry.service.clone_from(&self.service);
         entry.hostname.clone_from(&self.hostname);
-        entry.ddsource.clone_from(&self.source);
         let scope = entry
             .attributes
             .get(OTEL_SCOPE_NAME)
@@ -447,6 +455,15 @@ impl BaseFields {
     }
 }
 
+fn nest_attributes(entry: &mut IntakeEntry) {
+    if entry.attributes.is_empty() {
+        return;
+    }
+    let mut body = std::mem::take(&mut entry.attributes);
+    body.insert("message".into(), std::mem::take(&mut entry.message).into());
+    entry.message = Value::Object(body).to_string()
+}
+
 /// Receives OTLP log exports and queues them on the aggregator.
 struct LogsReceiver {
     handle: AggregatorHandle,
@@ -462,6 +479,7 @@ impl LogsService for LogsReceiver {
         let mut entries = translate(request.get_ref(), now_ms());
         for entry in &mut entries {
             self.base.apply(entry);
+            nest_attributes(entry);
         }
         let count = entries.len();
         self.handle.insert_batch(entries).map_err(|e| {
@@ -701,7 +719,6 @@ mod tests {
                     "otel.severity_number": "9",
                     "otel.severity_text": "Information",
                     "otel.timestamp": "1700000000123456789",
-                    "service.name": "func-app",
                 }),
             },
             Case {
@@ -825,12 +842,14 @@ mod tests {
                 }),
             },
             Case {
-                name: "resource attributes are strings; reserved names never replace an otel.* value",
+                name: "resource attributes are strings; reserved names never replace an otel.* value; service.* and telemetry.sdk.* are skipped",
                 resource: vec![
                     int_attr("count", 3),
                     double_attr("ratio", 2.0),
                     str_attr("hostname", "res-host"),
                     str_attr("service", "svc"),
+                    str_attr("service.name", "func-app"),
+                    str_attr("telemetry.sdk.name", "opentelemetry"),
                 ],
                 scope: named_scope("x"),
                 record: LogRecord {
@@ -1119,6 +1138,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nest_attributes_table() {
+        // (message, attributes, the message after nesting; None when it stays as it was)
+        let cases = [
+            ("m", json!({}), None),
+            (
+                "m",
+                json!({"a": "1"}),
+                Some(json!({"message": "m", "a": "1"})),
+            ),
+            (
+                r#"{"x":1}"#,
+                json!({"a": "1"}),
+                Some(json!({"message": r#"{"x":1}"#, "a": "1"})),
+            ),
+        ];
+        for (message, attributes, want) in cases {
+            let mut entry = IntakeEntry::from_message(message, 1);
+            entry.attributes = attributes.as_object().expect("object").clone();
+            nest_attributes(&mut entry);
+            assert!(entry.attributes.is_empty(), "message {message:?}");
+            match want {
+                None => assert_eq!(entry.message, message),
+                Some(want) => assert_eq!(
+                    serde_json::from_str::<Value>(&entry.message).expect("json"),
+                    want,
+                    "message {message:?}"
+                ),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn grpc_export_reaches_the_aggregator() {
         let (service, handle) = AggregatorService::new();
@@ -1149,7 +1200,11 @@ mod tests {
         assert_eq!(batches.len(), 1);
         let entries: Vec<Value> = serde_json::from_slice(&batches[0]).expect("json");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"], "over grpc");
+        let message: Value =
+            serde_json::from_str(entries[0]["message"].as_str().expect("message string"))
+                .expect("message json");
+        assert_eq!(message["message"], "over grpc");
+        assert_eq!(message["otel.scope.name"], "x");
         assert_eq!(entries[0]["status"], "Warning");
         assert_eq!(entries[0]["service"], "svc");
         assert_eq!(entries[0]["ddtags"], "env:test");
