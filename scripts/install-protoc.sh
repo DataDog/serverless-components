@@ -62,7 +62,22 @@ install_protoc() {
   echo "Downloading ${url}"
   curl -fsSL "${url}" -o "${download_path}"
 
-  unzip -qq "${download_path}" -d "${install_path}"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -qq "${download_path}" -d "${install_path}"
+  elif command -v pwsh >/dev/null 2>&1; then
+    local archive_path="${download_path}"
+    local dest_path="${install_path}"
+    if command -v cygpath >/dev/null 2>&1; then
+      archive_path=$(cygpath -w "${download_path}")
+      dest_path=$(cygpath -w "${install_path}")
+    fi
+    # shellcheck disable=SC2016
+    ARCHIVE_PATH="${archive_path}" DEST_PATH="${dest_path}" \
+      pwsh -NoProfile -Command 'Expand-Archive -LiteralPath $env:ARCHIVE_PATH -DestinationPath $env:DEST_PATH -Force -ErrorAction Stop'
+  else
+    echo >&2 "neither unzip nor pwsh found on PATH"
+    exit 1
+  fi
 
   # Set PATH appropriately depending on where script is running
   if [ -n "$GITHUB_PATH" ]; then
