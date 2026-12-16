@@ -186,13 +186,23 @@ pub struct Config {
 
 impl Config {
     pub fn new() -> Result<Config, Box<dyn std::error::Error>> {
-        let api_key: Cow<str> = env::var("DD_API_KEY")
-            .map_err(|_| anyhow::anyhow!("DD_API_KEY environment variable is not set"))?
-            .into();
+        env::var("DD_API_KEY")
+            .map_err(|_| anyhow::anyhow!("DD_API_KEY environment variable is not set"))?;
 
         let (app_name, env_type) = read_cloud_env().ok_or_else(|| {
             anyhow::anyhow!("Unable to identify environment. Shutting down Mini Agent.")
         })?;
+        Self::new_for_env(Some(app_name), env_type)
+    }
+
+    /// Builds the config for a caller that has already identified its environment.
+    pub fn new_for_env(
+        app_name: Option<String>,
+        env_type: trace_utils::EnvironmentType,
+    ) -> Result<Config, Box<dyn std::error::Error>> {
+        let api_key: Cow<str> = env::var("DD_API_KEY")
+            .map_err(|_| anyhow::anyhow!("DD_API_KEY environment variable is not set"))?
+            .into();
 
         // Windows named pipe name for APM receiver.
         // Normalize by adding \\.\pipe\ prefix if not present.
@@ -291,7 +301,7 @@ impl Config {
 
         #[allow(clippy::unwrap_used)]
         Ok(Config {
-            app_name: Some(app_name),
+            app_name,
             env_type,
             os: env::consts::OS.to_string(),
             max_request_content_length: 10 * 1024 * 1024, // 10MB in Bytes
@@ -377,6 +387,7 @@ mod tests {
 
     use crate::config;
     use datadog_agent_trace_sampler::ErrorSamplerMode;
+    use libdd_trace_utils::trace_utils;
 
     #[test]
     #[serial]
@@ -389,6 +400,33 @@ mod tests {
                 "Unable to identify environment. Shutting down Mini Agent."
             );
         });
+    }
+
+    #[test]
+    #[serial]
+    fn test_new_for_env_skips_cloud_detection() {
+        temp_env::with_vars(
+            [
+                ("DD_API_KEY", Some("_not_a_real_key_")),
+                ("DD_APM_DD_URL", Some("http://fakeintake:80")),
+            ],
+            || {
+                let config = config::Config::new_for_env(
+                    Some("parity-app".to_string()),
+                    trace_utils::EnvironmentType::AzureSpringApp,
+                )
+                .unwrap();
+                assert_eq!(config.app_name, Some("parity-app".to_string()));
+                assert_eq!(
+                    config.env_type,
+                    trace_utils::EnvironmentType::AzureSpringApp
+                );
+                assert_eq!(
+                    config.trace_intake.url,
+                    "http://fakeintake:80/api/v0.2/traces"
+                );
+            },
+        );
     }
 
     #[test]

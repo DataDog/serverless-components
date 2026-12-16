@@ -507,6 +507,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "datadog-init"
+version = "0.1.0"
+dependencies = [
+ "datadog-trace-agent",
+ "libdd-trace-utils",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "datadog-logs-agent"
 version = "0.1.0"
 dependencies = [
