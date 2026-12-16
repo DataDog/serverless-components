@@ -11,45 +11,71 @@ use ustr::Ustr;
 
 pub const EMPTY_TAGS: SortedTags = SortedTags { values: Vec::new() };
 
+/// Longest normalized tag key, in bytes, that can be dropped. Datadog truncates tags
+/// to 200 characters.
+const MAX_DROP_KEY_BYTES: usize = 200;
+
 /// Tag keys to drop from a metric's own tags. Keys are compared after
 /// [`normalize_tag_key`], so `Website_ID` and `website!id` match `website_id`.
 #[derive(Clone, Debug, Default)]
-pub struct DropTagKeys {
+pub(crate) struct DropTagKeys {
+    /// Normalized, sorted and deduplicated.
     keys: Vec<String>,
+    max_len: usize,
 }
 
 impl DropTagKeys {
-    pub fn new<S: AsRef<str>>(keys: &[S]) -> Self {
+    pub(crate) fn new<S: AsRef<str>>(keys: &[S]) -> Self {
         let mut keys: Vec<String> = keys
             .iter()
             .map(|k| normalize_tag_key(k.as_ref()).collect::<String>())
-            .filter(|k| !k.is_empty())
+            .filter(|k| !k.is_empty() && k.len() <= MAX_DROP_KEY_BYTES)
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        Self { keys }
+        let max_len = keys.iter().map(String::len).max().unwrap_or(0);
+        Self { keys, max_len }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
 
-    /// Whether `key` normalizes to one of the drop keys. Does not allocate.
-    pub fn matches(&self, key: &str) -> bool {
-        self.keys
-            .iter()
-            .any(|k| normalize_tag_key(key).eq(k.chars()))
+    /// Whether the tag `key[:value]` has one of the drop keys once the whole tag is
+    /// normalized, as the intake does: its key is the part before the first `:` of the
+    /// normalized tag. Does not allocate.
+    pub(crate) fn matches(&self, key: &str, value: &str) -> bool {
+        let sep = if value.is_empty() { "" } else { ":" };
+        let tag = key.chars().chain(sep.chars()).chain(value.chars());
+        let mut buf = [0u8; MAX_DROP_KEY_BYTES];
+        let mut len = 0;
+        for c in normalize(tag).take_while(|&c| c != ':') {
+            let end = len + c.len_utf8();
+            if end > self.max_len {
+                return false;
+            }
+            c.encode_utf8(&mut buf[len..end]);
+            len = end;
+        }
+        std::str::from_utf8(&buf[..len])
+            .is_ok_and(|k| self.keys.binary_search_by(|p| p.as_str().cmp(k)).is_ok())
     }
 }
 
-/// Normalizes a tag key close to how Datadog does (the Agent's `NormalizeTag`):
-/// lowercase (Unicode-aware), skip leading characters until the first letter, turn
+/// Normalizes a tag key close to how Datadog normalizes a tag (the Agent's
+/// `NormalizeTag`): lowercase, skip leading characters until the first letter, turn
 /// characters other than letters, digits, `_`, `-`, `.`, `/` and `:` into `_`, collapse
 /// runs of `_` and drop trailing `_`. Unicode letters and digits are kept. `-`, `.` and
 /// `/` stay significant, so `website.id` and `website_id` are different keys.
+/// Lowercasing uses Rust's `char::to_lowercase`, which may differ from Go for rare
+/// characters.
 pub fn normalize_tag_key(key: &str) -> impl Iterator<Item = char> + '_ {
+    normalize(key.chars())
+}
+
+fn normalize(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
     NormalizeTagKey {
-        chars: key.chars().flat_map(char::to_lowercase),
+        chars: chars.flat_map(char::to_lowercase),
         started: false,
         pending_underscore: false,
         buffered: None,
@@ -157,9 +183,9 @@ impl SortedTags {
 
     /// Removes tags whose key matches `keys`, whatever the value. Returns whether any
     /// tag was removed.
-    pub fn remove_keys(&mut self, keys: &DropTagKeys) -> bool {
+    pub(crate) fn remove_keys(&mut self, keys: &DropTagKeys) -> bool {
         let len = self.values.len();
-        self.values.retain(|(k, _)| !keys.matches(k));
+        self.values.retain(|(k, v)| !keys.matches(k, v));
         self.values.len() != len
     }
 
@@ -1332,17 +1358,26 @@ mod tests {
     fn drop_tag_keys_matching() {
         let keys = DropTagKeys::new(&["website_id"]);
         let cases = [
+            ("website_id:x", true),
+            ("Website_ID:x", true),
+            ("website!id:x", true),
+            (" website_id:x", true),
             ("website_id", true),
-            ("Website_ID", true),
-            ("website!id", true),
-            (" website_id", true),
-            ("website.id", false),
-            ("website-id", false),
-            ("website_ids", false),
-            ("route", false),
+            ("website_id:", true),
+            ("website_id:a:b:c", true),
+            ("1:website_id:theirs", true),
+            (":website_id:theirs", true),
+            ("website_id_:x", false),
+            ("website_id!:x", false),
+            ("website.id:x", false),
+            ("website-id:x", false),
+            ("website_ids:x", false),
+            ("route:website_id", false),
+            ("123", false),
         ];
-        for (key, matched) in cases {
-            assert_eq!(keys.matches(key), matched, "key {key:?}");
+        for (tag, dropped) in cases {
+            let mut tags = SortedTags::parse(tag).unwrap();
+            assert_eq!(tags.remove_keys(&keys), dropped, "tag {tag:?}");
         }
     }
 
