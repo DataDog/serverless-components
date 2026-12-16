@@ -28,7 +28,8 @@ async fn main() {
         }
     };
 
-    let code = lifecycle::run_in_process(&args).await;
+    let signals = lifecycle::listen_for_signals();
+    let code = lifecycle::run_in_process(&args, signals).await;
     if let Some(agent) = agent {
         agent.flush().await;
     }

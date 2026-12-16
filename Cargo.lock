@@ -511,6 +511,7 @@ name = "datadog-init"
 version = "0.1.0"
 dependencies = [
  "datadog-trace-agent",
+ "libc",
  "libdd-trace-utils",
  "tokio",
  "tracing",
