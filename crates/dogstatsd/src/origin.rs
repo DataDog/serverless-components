@@ -19,6 +19,7 @@ const DATADOG_PREFIX: &str = "datadog.";
 const AWS_LAMBDA_PREFIX: &str = "aws.lambda";
 const GOOGLE_CLOUD_RUN_PREFIX: &str = "gcp.run";
 const AZURE_FUNCTIONS_PREFIX: &str = "azure.functions";
+const AZURE_CONTAINER_APP_PREFIXES: [&str; 2] = ["azure.app_containerapps", "azure.containerapp"];
 const JVM_PREFIX: &str = "jvm.";
 const RUNTIME_PREFIX: &str = "runtime.";
 
@@ -90,6 +91,7 @@ impl Metric {
             } else if metric_prefix == AWS_LAMBDA_PREFIX
                 || metric_prefix == GOOGLE_CLOUD_RUN_PREFIX
                 || metric_prefix == AZURE_FUNCTIONS_PREFIX
+                || AZURE_CONTAINER_APP_PREFIXES.contains(&metric_prefix.as_str())
             {
                 OriginService::ServerlessEnhanced
             } else {
@@ -297,6 +299,34 @@ mod tests {
             origin.origin_service,
             OriginService::ServerlessCustom as u32
         );
+    }
+
+    #[test]
+    fn test_find_metric_origin_azure_container_app_enhanced() {
+        let tags = SortedTags::parse("origin:containerapp").unwrap();
+        for name in [
+            "azure.app_containerapps.enhanced.cold_start",
+            "azure.containerapp.enhanced.shutdown",
+        ] {
+            let metric = Metric {
+                id: 0,
+                name: name.into(),
+                value: MetricValue::Gauge(1.0),
+                tags: Some(tags.clone()),
+                timestamp: 0,
+            };
+            let origin = metric.find_origin(tags.clone()).unwrap();
+            assert_eq!(
+                origin.origin_category,
+                OriginCategory::ContainerAppMetrics as u32,
+                "{name}"
+            );
+            assert_eq!(
+                origin.origin_service,
+                OriginService::ServerlessEnhanced as u32,
+                "{name}"
+            );
+        }
     }
 
     #[test]
