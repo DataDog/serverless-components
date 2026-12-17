@@ -15,5 +15,6 @@ pub mod dogstatsd;
 pub mod errors;
 pub mod flusher;
 pub mod metric;
+pub mod metric_name;
 pub mod origin;
 pub mod util;

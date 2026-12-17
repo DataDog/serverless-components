@@ -19,6 +19,7 @@ use dogstatsd::{
     dogstatsd::{DogStatsD, DogStatsDConfig},
     flusher::{Flusher, FlusherConfig},
     metric::EMPTY_TAGS,
+    metric_name::{DEFAULT_NAMESPACE_EXCLUSIONS, MetricNameRules},
 };
 use tracing::{debug, error};
 
@@ -64,13 +65,13 @@ impl Metrics {
                 get("DD_BIND_HOST").as_deref(),
             ),
             port: parse_port(get("DD_DOGSTATSD_PORT").as_deref()),
-            metric_namespace: get("DD_STATSD_METRIC_NAMESPACE")
-                .and_then(|ns| dogstatsd::util::parse_metric_namespace(&ns)),
+            metric_namespace: None,
             so_rcvbuf: get("DD_DOGSTATSD_SO_RCVBUF").and_then(|v| v.parse().ok()),
             buffer_size: get("DD_DOGSTATSD_BUFFER_SIZE").and_then(|v| v.parse().ok()),
             queue_size: None,
             histograms_and_sets: true,
             drop_host_tag: true,
+            metric_names: Some(metric_names(&get)),
         };
         debug!(
             "datadog-init: DogStatsD listening on {}:{}",
@@ -115,6 +116,33 @@ fn intake_url_prefix(
         Some(site),
         MetricsIntakeUrlPrefixOverride::maybe_new(dd_url, dd_dd_url),
     )?)
+}
+
+/// Go's namespace, namespace exclusions and metric filter list. Lists are space-separated; an
+/// empty variable counts as unset. `DD_STATSD_METRIC_BLOCKLIST*` are the filter list's old names.
+fn metric_names(get: &impl Fn(&str) -> Option<String>) -> MetricNameRules {
+    let non_empty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+    let list = |v: String| v.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let exclusions = non_empty("DD_STATSD_METRIC_NAMESPACE_BLACKLIST")
+        .map(list)
+        .unwrap_or_else(|| {
+            DEFAULT_NAMESPACE_EXCLUSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        });
+    let filter = non_empty("DD_METRIC_FILTERLIST")
+        .or_else(|| non_empty("DD_STATSD_METRIC_BLOCKLIST"))
+        .map(list)
+        .unwrap_or_default();
+    let match_prefix = non_empty("DD_METRIC_FILTERLIST_MATCH_PREFIX")
+        .or_else(|| non_empty("DD_STATSD_METRIC_BLOCKLIST_MATCH_PREFIX"));
+    MetricNameRules::new(
+        &get("DD_STATSD_METRIC_NAMESPACE").unwrap_or_default(),
+        exclusions,
+        &filter,
+        parse_bool(match_prefix.as_deref()),
+    )
 }
 
 /// Go listens on every interface with non-local traffic on, else on `DD_BIND_HOST` (default
@@ -171,6 +199,52 @@ mod tests {
         ];
         for (value, want) in bools {
             assert_eq!(parse_bool(value), want, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn metric_names_from_env() {
+        type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, Option<&'a str>);
+        let cases: [Case; 6] = [
+            (
+                &[("DD_STATSD_METRIC_NAMESPACE", "ns")],
+                "jvm.x",
+                Some("jvm.x"),
+            ),
+            (
+                &[
+                    ("DD_STATSD_METRIC_NAMESPACE", "ns"),
+                    ("DD_STATSD_METRIC_NAMESPACE_BLACKLIST", "keep. other"),
+                ],
+                "jvm.x",
+                Some("ns.jvm.x"),
+            ),
+            (&[("DD_METRIC_FILTERLIST", "a b")], "b", None),
+            (&[("DD_STATSD_METRIC_BLOCKLIST", "b")], "b", None),
+            (
+                &[
+                    ("DD_METRIC_FILTERLIST", "a"),
+                    ("DD_STATSD_METRIC_BLOCKLIST", "b"),
+                ],
+                "b",
+                Some("b"),
+            ),
+            (
+                &[
+                    ("DD_METRIC_FILTERLIST", "a"),
+                    ("DD_METRIC_FILTERLIST_MATCH_PREFIX", "true"),
+                ],
+                "ab",
+                None,
+            ),
+        ];
+        for (vars, name, want) in cases {
+            let get = |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            };
+            assert_eq!(metric_names(&get).apply(name).as_deref(), want, "{vars:?}");
         }
     }
 
