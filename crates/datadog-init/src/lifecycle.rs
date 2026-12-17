@@ -1,8 +1,8 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-process lifecycle: run the user's app as a child, forward signals to it, and return its
-//! exit code.
+//! Lifecycles. In-process: run the user's app as a child, forward signals to it, and return its
+//! exit code. Sidecar: wait for SIGINT or SIGTERM, then exit 0.
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
@@ -10,7 +10,52 @@ use std::process::{ExitStatus, Stdio};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
+
+/// How datadog-init runs, picked from its arguments like Go's `DetectMode`: none means sidecar,
+/// anything else (even one blank argument) means in-process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    InProcess,
+    Sidecar,
+}
+
+impl Mode {
+    pub fn from_args(args: &[String]) -> Mode {
+        if args.is_empty() {
+            Mode::Sidecar
+        } else {
+            Mode::InProcess
+        }
+    }
+
+    /// The logger name Go prints in every line.
+    pub fn logger_name(self) -> &'static str {
+        match self {
+            Mode::InProcess => "SERVERLESS_INIT",
+            Mode::Sidecar => "SERVERLESS_SIDECAR",
+        }
+    }
+}
+
+/// Sidecar mode: blocks until SIGINT or SIGTERM and returns 0. Unlike in-process mode, Go
+/// listens for these two signals only. Must be called inside a tokio runtime.
+pub async fn run_sidecar() -> i32 {
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        error!("datadog-init: cannot listen for SIGINT and SIGTERM");
+        return 1;
+    };
+    // Go prints the signal's name as Go's `syscall.Signal` spells it.
+    let name = tokio::select! {
+        _ = term.recv() => "terminated",
+        _ = int.recv() => "interrupt",
+    };
+    info!("Received signal '{name}', shutting down...");
+    0
+}
 
 /// Listens for every signal it can and sends each one it receives, except SIGCHLD.
 ///
@@ -149,6 +194,20 @@ async fn run_child(
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn mode_from_args() {
+        let cases: [(&[&str], Mode); 4] = [
+            (&[], Mode::Sidecar),
+            (&[""], Mode::InProcess),
+            (&["/app"], Mode::InProcess),
+            (&["/app", "--flag"], Mode::InProcess),
+        ];
+        for (args, want) in cases {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert_eq!(Mode::from_args(&args), want, "args {args:?}");
+        }
+    }
 
     #[test]
     fn exit_code_follows_go() {

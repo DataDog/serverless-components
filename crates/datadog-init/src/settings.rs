@@ -11,9 +11,6 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
-/// The logger name Go prints in every line (in-process mode).
-const LOGGER_NAME: &str = "SERVERLESS_INIT";
-
 /// The level from `DD_LOG_LEVEL` (only that variable), `error` when unset. Go also takes
 /// per-package rules and fails at startup on a spec it can't parse; here anything that is
 /// not one bare level falls back to `error`.
@@ -41,7 +38,8 @@ pub fn api_key(raw: Option<&str>) -> Option<String> {
 }
 
 /// Go's serverless console format: `2006-01-02 15:04:05 UTC | SERVERLESS_INIT | DEBUG | msg`.
-pub struct GoFormat;
+/// The field is the logger name, which depends on the mode (see `Mode::logger_name`).
+pub struct GoFormat(pub &'static str);
 
 impl<S, N> FormatEvent<S, N> for GoFormat
 where
@@ -61,7 +59,8 @@ where
             .map_err(|_| fmt::Error)?;
         write!(
             writer,
-            "{date} UTC | {LOGGER_NAME} | {} | ",
+            "{date} UTC | {} | {} | ",
+            self.0,
             level_name(event.metadata().level())
         )?;
         ctx.format_fields(writer.by_ref(), event)?;
