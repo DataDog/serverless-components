@@ -88,7 +88,7 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     .then(|| job::Job::new(&span_modifier.tags));
     span_modifier.job = job.as_ref().map(job::Job::modifier);
     // Without a key Go runs the app with no trace agent and DogStatsD off. Logs still pass through.
-    let (agent, metrics, metadata) = if let Some(api_key) = api_key.as_deref() {
+    let (agent, metadata) = if let Some(api_key) = api_key.as_deref() {
         let agent = if core::apm_enabled(env("DD_APM_ENABLED").as_deref()) {
             match core::Agent::start(&workload, span_modifier, tags::function_tags(env), env).await
             {
@@ -102,20 +102,26 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
             info!("Trace agent is disabled");
             None
         };
-        let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);
-        let metrics = metrics::Metrics::start(api_key, workload.metric_names(), &metric_tags, env)
-            .await
-            .inspect_err(|e| error!("datadog-init: DogStatsD not started: {e}"))
-            .ok();
         let tags = tags::trace_tags(&workload, args.is_empty(), env);
         let metadata = metadata::start(api_key, &workload, &tags, &args, env);
-        (agent, metrics, metadata)
+        (agent, metadata)
     } else {
         warn!(
             "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
         );
-        (None, None, None)
+        (None, None)
     };
+    // Go runs its aggregator and forwarder even without a key.
+    let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);
+    let metrics = metrics::Metrics::start(
+        api_key.as_deref(),
+        workload.metric_names(),
+        &metric_tags,
+        env,
+    )
+    .await
+    .inspect_err(|e| error!("datadog-init: DogStatsD not started: {e}"))
+    .ok();
 
     // Go starts the logs agent even without an API key.
     let mut logs = logs::Logs::start(

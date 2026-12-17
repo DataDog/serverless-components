@@ -22,7 +22,8 @@ use tracing::{error, warn};
 use crate::workload::Workload;
 
 /// The trace-agent version Go serverless-init 1.13.0 reports in /info.
-const GO_TRACE_AGENT_VERSION: &str = "7.86.1";
+/// Go serverless-init 1.13.0's agent version.
+pub(crate) const GO_AGENT_VERSION: &str = "7.86.1";
 
 /// Go's `serverlessProfileTags`, the span tags profiles also get. `replicate_name` is Go's
 /// typo for `replica_name`, so the replica name never reaches profiles.
@@ -107,7 +108,7 @@ impl Agent {
         config.profiling_extra_tags = Some(profile_tags(&span_modifier.tags));
         config.span_modifier = Some(span_modifier);
         // Go serverless-init 1.13.0's /info: trace-agent version 7.86.1, P0s may be dropped.
-        config.info_version = Some(GO_TRACE_AGENT_VERSION.to_string());
+        config.info_version = Some(GO_AGENT_VERSION.to_string());
         config.client_drop_p0s = Some(true);
         // Go's concentrator, replaced by a no-op when DD_SERVERLESS_INIT_DISABLE_TRACE_STATS is
         // true; tracer stats are forwarded either way.
