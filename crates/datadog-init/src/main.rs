@@ -15,6 +15,7 @@ mod lifecycle;
 mod logs;
 mod metrics;
 mod multiline;
+mod otlp;
 mod rules;
 mod tags;
 mod tailer;

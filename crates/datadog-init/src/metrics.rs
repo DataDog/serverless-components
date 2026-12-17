@@ -88,6 +88,11 @@ impl Metrics {
             url: format!("{intake}/api/v1/check_run"),
             api_key: api_key.to_string(),
         };
+        if let Some(endpoint) =
+            get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT").filter(|e| !e.is_empty())
+        {
+            crate::otlp::start(endpoint, own.clone());
+        }
         let enhanced = enhanced::enabled(get("DD_ENHANCED_METRICS_ENABLED").as_deref())
             .then(|| Enhanced::start(own, names, tags));
 
