@@ -52,6 +52,18 @@ impl Workload {
         }
     }
 
+    /// Go's `GetDefaultLogsSource`, used when `DD_SOURCE` is unset.
+    #[allow(dead_code)] // for the logs agent, which isn't wired yet
+    pub fn default_logs_source(&self) -> &'static str {
+        match self {
+            Workload::MicroVm => "lambdamicrovm",
+            Workload::CloudRun { .. } | Workload::CloudRunJob => "cloudrun",
+            Workload::ContainerApp { .. } => "containerapp",
+            Workload::AppService => "appservice",
+            Workload::Local => "unknown",
+        }
+    }
+
     /// The names of the agent's own metrics: Go's `GetMetricPrefix`, `GetUsageMetricSuffix`
     /// and each workload's start and shutdown metrics.
     pub fn metric_names(&self) -> MetricNames {
@@ -209,7 +221,8 @@ mod tests {
         let aca = Workload::ContainerApp {
             name: "a".to_string(),
         };
-        let cases: [(Workload, &[&str], &[&str], &str); 4] = [
+        // (workload, start, shutdown, usage, default logs source)
+        let cases: [(Workload, &[&str], &[&str], &str, &str); 4] = [
             (
                 aca,
                 &[
@@ -221,28 +234,33 @@ mod tests {
                     "azure.containerapp.enhanced.shutdown",
                 ],
                 "azure.app_containerapps.enhanced.replica",
+                "containerapp",
             ),
             (
                 Workload::Local,
                 &["datadog.serverless_agent.enhanced.cold_start"],
                 &["datadog.serverless_agent.enhanced.shutdown"],
                 "datadog.serverless_agent.enhanced.instance",
+                "unknown",
             ),
             (
                 Workload::MicroVm,
                 &[],
                 &[],
                 "aws.lambda.microvm.enhanced.instance",
+                "lambdamicrovm",
             ),
             (
                 Workload::CloudRunJob,
                 &[],
                 &[],
                 "gcp.run.container.enhanced.instance",
+                "cloudrun",
             ),
         ];
-        for (w, start, shutdown, usage) in cases {
+        for (w, start, shutdown, usage, source) in cases {
             let names = w.metric_names();
+            assert_eq!(w.default_logs_source(), source, "{w:?}");
             assert_eq!(names.start, start, "{w:?}");
             assert_eq!(names.shutdown, shutdown, "{w:?}");
             assert_eq!(names.usage, usage, "{w:?}");
