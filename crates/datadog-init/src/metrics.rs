@@ -61,10 +61,8 @@ impl Metrics {
         let (service, handle) = AggregatorService::new(dogstatsd_tags, CONTEXTS)?;
         tokio::spawn(service.run());
 
-        let mut client = create_reqwest_client_builder()?.timeout(HTTP_TIMEOUT);
-        if let Some(proxy) = get("DD_PROXY_HTTPS").filter(|p| !p.is_empty()) {
-            client = client.proxy(reqwest::Proxy::https(proxy)?);
-        }
+        let client =
+            crate::proxy::apply(create_reqwest_client_builder()?.timeout(HTTP_TIMEOUT), &get)?;
         let api_key_factory = Arc::new(ApiKeyFactory::new(api_key));
         let intake = intake_url_prefix(&get)?;
         let client = client.build()?;
@@ -91,7 +89,10 @@ impl Metrics {
         if let Some(endpoint) =
             get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT").filter(|e| !e.is_empty())
         {
-            crate::otlp::start(endpoint, own.clone());
+            let port = get("DD_APM_RECEIVER_PORT")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8126);
+            crate::otlp::start(endpoint, own.clone(), port);
         }
         let enhanced = enhanced::enabled(get("DD_ENHANCED_METRICS_ENABLED").as_deref())
             .then(|| Enhanced::start(own, names, tags));

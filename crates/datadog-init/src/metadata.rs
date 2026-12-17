@@ -274,12 +274,13 @@ pub fn start(
             return None;
         }
     };
-    if let Some(proxy) = get("DD_PROXY_HTTPS").filter(|p| !p.is_empty()) {
-        match reqwest::Proxy::https(proxy) {
-            Ok(p) => client = client.proxy(p),
-            Err(e) => warn!("datadog-init: metadata proxy ignored: {e}"),
+    client = match crate::proxy::apply(client, &get) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("datadog-init: metadata not sent: {e}");
+            return None;
         }
-    }
+    };
     let client = match client.build() {
         Ok(c) => c,
         Err(e) => {

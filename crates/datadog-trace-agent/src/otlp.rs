@@ -778,7 +778,9 @@ pub async fn serve(endpoint: String, receiver_port: u16) -> anyhow::Result<()> {
     }
 }
 
-async fn handle(
+/// Handles one OTLP/HTTP request: `POST /v1/traces` is converted and forwarded to `traces_url`,
+/// anything else is a 404. Public so another receiver can serve it on a shared endpoint.
+pub async fn handle(
     req: Request<hyper::body::Incoming>,
     client: reqwest::Client,
     traces_url: String,

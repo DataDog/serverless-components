@@ -94,9 +94,10 @@ fn stdout_service(get: &impl Fn(&str) -> Option<String>) -> String {
 }
 
 /// The intake URL from the Agent's `logs_config.logs_dd_url` (Go's `parseAddressWithScheme`
-/// and `buildURL`): `http(s)://host[:port][/prefix]`, or `host:port` over HTTPS. The legacy
+/// and `buildURL`): `http(s)://host[:port][/prefix]`, or `host:port` over HTTPS (HTTP when
+/// `logs_config.logs_no_ssl` is true). The legacy
 /// paths `/v1/input` and `/api/v2/logs` count as no prefix. `None` when unset.
-fn custom_intake_url(logs_dd_url: Option<&str>) -> Result<Option<String>, String> {
+fn custom_intake_url(logs_dd_url: Option<&str>, no_ssl: bool) -> Result<Option<String>, String> {
     let Some(raw) = logs_dd_url else {
         return Ok(None);
     };
@@ -111,7 +112,8 @@ fn custom_intake_url(logs_dd_url: Option<&str>) -> Result<Option<String>, String
         else {
             return Err(format!("could not parse {raw}: missing port in address"));
         };
-        return Ok(Some(format!("https://{host}:{port}/api/v2/logs")));
+        let scheme = if no_ssl { "http" } else { "https" };
+        return Ok(Some(format!("{scheme}://{host}:{port}/api/v2/logs")));
     };
     let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
     let path = if path == "/v1/input" || path == "/api/v2/logs" {
@@ -218,14 +220,13 @@ impl Logs {
         if !matches!(
             config.mode,
             Destination::ObservabilityPipelinesWorker { .. }
-        ) && let Some(url) = custom_intake_url(get("DD_LOGS_CONFIG_LOGS_DD_URL").as_deref())?
-        {
+        ) && let Some(url) = custom_intake_url(
+            get("DD_LOGS_CONFIG_LOGS_DD_URL").as_deref(),
+            crate::metrics::parse_bool(get("DD_LOGS_CONFIG_LOGS_NO_SSL").as_deref()),
+        )? {
             config.mode = Destination::DatadogUrl { url };
         }
-        let mut client = create_reqwest_client_builder()?;
-        if let Some(proxy) = get("DD_PROXY_HTTPS").filter(|p| !p.is_empty()) {
-            client = client.proxy(reqwest::Proxy::https(proxy)?);
-        }
+        let client = crate::proxy::apply(create_reqwest_client_builder()?, &get)?;
         let (service, aggregator) = AggregatorService::new();
         tokio::spawn(service.run());
         let flusher = LogFlusher::new(config, client.build()?, aggregator.clone());
@@ -353,35 +354,46 @@ mod tests {
     #[test]
     fn custom_intake_url_like_go() {
         let cases = [
-            (None, Ok(None)),
+            (None, false, Ok(None)),
             (
                 Some("http://fakeintake:80"),
+                false,
                 Ok(Some("http://fakeintake:80/api/v2/logs")),
             ),
             (
                 Some("https://proxy.example/prefix"),
+                false,
                 Ok(Some("https://proxy.example/prefix/api/v2/logs")),
             ),
             (
                 Some("https://proxy.example/api/v2/logs"),
+                false,
                 Ok(Some("https://proxy.example/api/v2/logs")),
             ),
             (
                 Some("http://proxy.example/v1/input"),
+                false,
                 Ok(Some("http://proxy.example/api/v2/logs")),
             ),
             (
                 Some("intake.example:443"),
+                false,
                 Ok(Some("https://intake.example:443/api/v2/logs")),
             ),
             (
+                Some("fakeintake:80"),
+                true,
+                Ok(Some("http://fakeintake:80/api/v2/logs")),
+            ),
+            (
                 Some("intake.example"),
+                false,
                 Err("could not parse intake.example: missing port in address".to_string()),
             ),
         ];
-        for (raw, want) in cases {
+        for (raw, no_ssl, want) in cases {
             assert_eq!(
-                custom_intake_url(raw),
+                custom_intake_url(raw, no_ssl),
                 want.map(|u| u.map(str::to_string)),
                 "{raw:?}"
             );

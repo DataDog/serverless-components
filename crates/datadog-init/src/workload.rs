@@ -55,7 +55,6 @@ impl Workload {
     }
 
     /// Go's `GetDefaultLogsSource`, used when `DD_SOURCE` is unset.
-    #[allow(dead_code)] // for the logs agent, which isn't wired yet
     pub fn default_logs_source(&self) -> &'static str {
         match self {
             Workload::MicroVm => "lambdamicrovm",

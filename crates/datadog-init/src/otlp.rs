@@ -1,17 +1,19 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP/HTTP metrics receiver (`DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT`), a small part
-//! of Go's embedded OTel pipeline: `POST /v1/metrics` in protobuf or JSON, gauges and sums
-//! mapped like opentelemetry-mapping-go and added to the agent's own metric aggregator.
+//! OTLP/HTTP receiver (`DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT`), a small part of Go's
+//! embedded OTel pipeline. `POST /v1/metrics` in protobuf or JSON: gauges and sums mapped like
+//! opentelemetry-mapping-go and added to the agent's own metric aggregator. `POST /v1/traces`
+//! goes to the trace agent's OTLP handler. One listener serves both, as in Go.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use dogstatsd::aggregator::AggregatorHandle;
 use dogstatsd::metric::{Metric, MetricValue, SortedTags};
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -99,9 +101,12 @@ const DELTA: i32 = 1;
 /// Previous values of cumulative monotonic sums, by name and tags.
 type Previous = Arc<Mutex<HashMap<(String, String), f64>>>;
 
-/// Listens on `endpoint` (`host:port`) in the background.
-pub fn start(endpoint: String, handle: AggregatorHandle) {
+/// Listens on `endpoint` (`host:port`) in the background. Traces are forwarded to the trace
+/// receiver on `receiver_port`.
+pub fn start(endpoint: String, handle: AggregatorHandle, receiver_port: u16) {
     let previous = Previous::default();
+    let client = reqwest::Client::new();
+    let traces_url = format!("http://127.0.0.1:{receiver_port}/v0.7/traces");
     tokio::spawn(async move {
         let listener = match tokio::net::TcpListener::bind(&endpoint).await {
             Ok(l) => l,
@@ -113,8 +118,19 @@ pub fn start(endpoint: String, handle: AggregatorHandle) {
         debug!("datadog-init: OTLP HTTP receiver listening on {endpoint}");
         while let Ok((stream, _)) = listener.accept().await {
             let (handle, previous) = (handle.clone(), previous.clone());
+            let (client, traces_url) = (client.clone(), traces_url.clone());
             tokio::spawn(async move {
-                let svc = service_fn(move |req| serve(req, handle.clone(), previous.clone()));
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let (handle, previous) = (handle.clone(), previous.clone());
+                    let (client, traces_url) = (client.clone(), traces_url.clone());
+                    async move {
+                        if req.uri().path() == "/v1/traces" {
+                            datadog_trace_agent::otlp::handle(req, client, traces_url).await
+                        } else {
+                            serve(req, handle, previous).await
+                        }
+                    }
+                });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
                     .await;
@@ -127,11 +143,11 @@ async fn serve(
     req: Request<Incoming>,
     handle: AggregatorHandle,
     previous: Previous,
-) -> Result<Response<String>, Infallible> {
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let reply = |status: StatusCode, body: &str| {
         Ok(Response::builder()
             .status(status)
-            .body(body.to_string())
+            .body(Full::new(Bytes::from(body.to_string())))
             .unwrap_or_default())
     };
     if req.method() != Method::POST || req.uri().path() != "/v1/metrics" {

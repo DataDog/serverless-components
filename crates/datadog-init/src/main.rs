@@ -19,6 +19,7 @@ mod metadata;
 mod metrics;
 mod multiline;
 mod otlp;
+mod proxy;
 mod rules;
 mod settings;
 mod tags;
