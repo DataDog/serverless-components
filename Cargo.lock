@@ -688,6 +688,7 @@ dependencies = [
  "datadog-fips",
  "datadog-mock-intake",
  "duplicate",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-http-proxy",

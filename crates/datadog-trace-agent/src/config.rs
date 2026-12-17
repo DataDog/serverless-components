@@ -74,6 +74,7 @@ pub(crate) fn resolve_payload_env<'a>(payload_env: &'a str, config_env: &'a str)
 }
 
 const DEFAULT_DOGSTATSD_PORT: u16 = 8125;
+pub const DEFAULT_TARGET_TPS: f64 = 10.0;
 const DSM_PIPELINE_STATS_ROUTE: &str = "/api/v0.1/pipeline_stats";
 
 #[derive(Debug)]
@@ -192,6 +193,17 @@ pub struct Config {
     pub error_rare_sample_tracer_drop: bool,
     /// Set by datadog-init; `None` keeps the `env_type` origin tags.
     pub span_modifier: Option<crate::trace_processor::SpanModifier>,
+    /// The priority sampler's target traces per second, from `DD_APM_TARGET_TPS` (10).
+    pub target_tps: f64,
+    /// Agent version reported by /info, set by datadog-init; `None` omits it.
+    pub info_version: Option<String>,
+    /// Overrides /info's `client_drop_p0s`, which otherwise is true only when the agent
+    /// does not compute stats.
+    pub client_drop_p0s: Option<bool>,
+    /// Set by datadog-init: profiles are reverse-proxied as in the Go agent, with these tags
+    /// after Go's host, default_env and agent_version tags. `None` buffers them through the
+    /// `ProxyFlusher`.
+    pub profiling_extra_tags: Option<Vec<(String, String)>>,
 }
 
 impl Config {
@@ -286,10 +298,9 @@ impl Config {
 
         // TODO: Create helper functions for this in libdatadog
         let mut profiling_intake_url = format!("https://intake.profile.{}/api/v2/profile", dd_site);
-        // DD_APM_PROFILING_DD_URL env var will primarily be used for integration tests
-        // overrides the prefix of the profiling intake url
-        if let Ok(endpoint_prefix) = env::var("DD_APM_PROFILING_DD_URL") {
-            profiling_intake_url = format!("{endpoint_prefix}/api/v2/profile");
+        // DD_APM_PROFILING_DD_URL is the whole profiling intake URL, as in the Go agent.
+        if let Ok(url) = env::var("DD_APM_PROFILING_DD_URL") {
+            profiling_intake_url = url;
         };
 
         let obfuscation_config =
@@ -314,7 +325,7 @@ impl Config {
             app_name,
             env_type,
             os: env::consts::OS.to_string(),
-            max_request_content_length: 10 * 1024 * 1024, // 10MB in Bytes
+            max_request_content_length: 25 * 1024 * 1024, // Go's default max payload size
             trace_flush_interval_secs: 3,
             stats_flush_interval_secs: 3,
             proxy_request_timeout_secs: 30,
@@ -378,6 +389,13 @@ impl Config {
             error_rare_sample_tracer_drop: env::var("DD_APM_FEATURES")
                 .is_ok_and(|raw| error_rare_sample_tracer_drop_enabled(&raw)),
             span_modifier: None,
+            target_tps: env::var("DD_APM_TARGET_TPS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(DEFAULT_TARGET_TPS),
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
         })
     }
 }
@@ -1150,6 +1168,10 @@ pub mod test_helpers {
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
             span_modifier: None,
+            target_tps: DEFAULT_TARGET_TPS,
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,

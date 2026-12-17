@@ -323,17 +323,18 @@ async fn test_mini_agent_tcp_handles_requests() {
         serde_json::from_slice(&body).expect("Failed to parse /info response as JSON");
 
     // Check endpoints array
-    assert_eq!(
-        json["endpoints"],
-        serde_json::json!([
-            "/v0.4/traces",
-            "/v0.6/stats",
-            "/info",
-            "/v0.1/pipeline_stats",
-            "/profiling/v1/input"
-        ]),
-        "Expected endpoints array"
-    );
+    // Go 1.13.0's 23 endpoints.
+    let endpoints = json["endpoints"].as_array().expect("endpoints array");
+    assert_eq!(endpoints.len(), 23, "{endpoints:?}");
+    for e in [
+        "/v0.3/traces",
+        "/v0.4/traces",
+        "/v0.5/traces",
+        "/v0.7/traces",
+        "/v1.0/traces",
+    ] {
+        assert!(endpoints.contains(&serde_json::json!(e)), "{e} missing");
+    }
 
     // Check client_drop_p0s flag
     assert_eq!(
@@ -437,17 +438,18 @@ async fn test_mini_agent_named_pipe_handles_requests() {
         serde_json::from_slice(&body).expect("Failed to parse /info response as JSON");
 
     // Check endpoints array
-    assert_eq!(
-        json["endpoints"],
-        serde_json::json!([
-            "/v0.4/traces",
-            "/v0.6/stats",
-            "/info",
-            "/v0.1/pipeline_stats",
-            "/profiling/v1/input"
-        ]),
-        "Expected endpoints array"
-    );
+    // Go 1.13.0's 23 endpoints.
+    let endpoints = json["endpoints"].as_array().expect("endpoints array");
+    assert_eq!(endpoints.len(), 23, "{endpoints:?}");
+    for e in [
+        "/v0.3/traces",
+        "/v0.4/traces",
+        "/v0.5/traces",
+        "/v0.7/traces",
+        "/v1.0/traces",
+    ] {
+        assert!(endpoints.contains(&serde_json::json!(e)), "{e} missing");
+    }
 
     // Check client_drop_p0s flag
     assert_eq!(

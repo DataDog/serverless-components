@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datadog_agent_trace_sampler::{
-    ErrorSamplerConfig, ErrorsSampler, SampleDecision, SpanView, TraceView,
+    ErrorSamplerConfig, ErrorsSampler, PrioritySampler, SampleDecision, SpanView, TraceView,
+    weight_root,
 };
 use http_body_util::BodyExt;
 use hyper::{StatusCode, http};
@@ -26,6 +27,7 @@ use crate::{
     aggregator::MAX_CONTENT_SIZE_BYTES,
     config::{Config, resolve_payload_env},
     http_utils::{self, log_and_create_http_response, log_and_create_traces_success_http_response},
+    receiver::{self, TraceReply, TraceVersion},
     stats_concentrator_service::StatsConcentratorHandle,
 };
 
@@ -206,6 +208,8 @@ pub struct ServerlessTraceProcessor {
     error_rescue_state: Arc<Mutex<ErrorRescueState>>,
     /// False when the configured TPS disables the sampler, so rescue never locks.
     error_rescue_enabled: bool,
+    /// Keeps the `rate_by_service` map tracers get back.
+    priority_sampler: Arc<std::sync::Mutex<PrioritySampler>>,
 }
 
 impl ServerlessTraceProcessor {
@@ -222,6 +226,57 @@ impl ServerlessTraceProcessor {
             enqueue_permits: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_ENQUEUES)),
             error_rescue_enabled: !error_rescue_state.sampler.is_disabled(),
             error_rescue_state: Arc::new(Mutex::new(error_rescue_state)),
+            priority_sampler: Arc::new(std::sync::Mutex::new(PrioritySampler::new(
+                &config.env,
+                config.target_tps,
+                1.0,
+            ))),
+        }
+    }
+
+    /// The reply for a request, from the rates before this request's traces are counted
+    /// (Go answers before the traces are processed).
+    fn reply(&self, version: TraceVersion, headers: &hyper::HeaderMap) -> TraceReply {
+        let tracer_version = headers
+            .get(http_utils::RATES_PAYLOAD_VERSION_HEADER)
+            .and_then(|v| v.to_str().ok());
+        match self.priority_sampler.lock() {
+            Ok(s) => {
+                receiver::trace_reply(version, s.rates_by_service(), s.version(), tracer_version)
+            }
+            Err(_) => receiver::trace_reply(version, &Default::default(), "", tracer_version),
+        }
+    }
+
+    /// Counts each chunk in the priority sampler, as Go's `PrioritySampler.Sample` does.
+    fn count_priorities(&self, payload: &TracerPayloadCollection) {
+        let TracerPayloadCollection::V07(tracer_payloads) = payload else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let Ok(mut sampler) = self.priority_sampler.lock() else {
+            return;
+        };
+        for tp in tracer_payloads {
+            for chunk in &tp.chunks {
+                let Ok(root) = trace_utils::get_root_span_index(&chunk.spans) else {
+                    continue;
+                };
+                let root = &chunk.spans[root];
+                let env = root
+                    .meta
+                    .get("env")
+                    .map(String::as_str)
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| resolve_payload_env(&tp.env, ""));
+                let weight = weight_root(
+                    root.metrics.get("_sample_rate").copied(),
+                    root.metrics.get("_dd1.sr.rapre").copied(),
+                );
+                sampler.count(now, chunk.priority, &root.service, env, weight);
+            }
         }
     }
 
@@ -418,7 +473,9 @@ impl TraceProcessor for ServerlessTraceProcessor {
         mini_agent_metadata: Arc<trace_utils::MiniAgentMetadata>,
     ) -> http::Result<http_common::HttpResponse> {
         debug!("Received traces to process");
+        let version = TraceVersion::from_path(req.uri().path()).unwrap_or(TraceVersion::V04);
         let (parts, body) = req.into_parts();
+        let reply = self.reply(version, &parts.headers);
 
         if let Some(response) = http_utils::verify_request_content_length(
             &parts.headers,
@@ -447,6 +504,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 return log_and_create_traces_success_http_response(
                     "Dropped traces due to enqueue capacity",
                     StatusCode::OK,
+                    &reply,
                 );
             }
         };
@@ -455,7 +513,11 @@ impl TraceProcessor for ServerlessTraceProcessor {
 
         // deserialize traces from the request body, convert to protobuf structs (see trace-protobuf
         // crate)
-        let (body_size, traces) = match trace_utils::get_traces_from_request_body(body).await {
+        let receiver::Decoded {
+            body_size,
+            traces,
+            chunk_fields,
+        } = match receiver::decode(version, body).await {
             Ok(res) => res,
             Err(err) => {
                 return log_and_create_http_response(
@@ -487,9 +549,18 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 return log_and_create_traces_success_http_response(
                     &format!("Error processing trace chunks: {err}"),
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    &reply,
                 );
             }
         };
+
+        if let (Some(fields), TracerPayloadCollection::V07(tracer_payloads)) =
+            (chunk_fields, &mut payload)
+            && let [tp] = tracer_payloads.as_mut_slice()
+        {
+            receiver::apply_chunk_fields(&mut tp.chunks, fields);
+        }
+        self.count_priorities(&payload);
 
         // Add function_tags to payload if we can
         if let Some(function_tags) = config.tags.function_tags()
@@ -576,6 +647,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
         log_and_create_traces_success_http_response(
             "Successfully buffered traces to be flushed.",
             StatusCode::OK,
+            &reply,
         )
     }
 }
@@ -656,6 +728,10 @@ mod tests {
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
             span_modifier: None,
+            target_tps: crate::config::DEFAULT_TARGET_TPS,
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
             agent_stats_computation_enabled: false,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,

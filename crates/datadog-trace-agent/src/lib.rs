@@ -15,6 +15,8 @@ pub mod idx;
 pub mod mini_agent;
 pub mod peer_tags;
 pub mod proxy_flusher;
+pub mod receiver;
+pub mod receiver_proxy;
 pub mod stats_concentrator_service;
 pub mod stats_flusher;
 pub mod stats_processor;

@@ -36,27 +36,26 @@ pub fn log_and_create_http_response(
         .body(http_common::Body::from(body))
 }
 
-/// Does two things:
-/// 1. Logs the given message
-/// 2. Returns the rate_by_service map to use to set the sampling priority in the body of JSON
-///    response with the given status code.
-///
-/// Response body format:
-/// {
-///     "rate_by_service": {
-///         "service:,env:":1
-///     }
-/// }
+/// Logs the message and answers a trace request with the tracer reply (see
+/// `receiver::TraceReply`).
 pub fn log_and_create_traces_success_http_response(
     message: &str,
     status: StatusCode,
+    reply: &crate::receiver::TraceReply,
 ) -> http::Result<http_common::HttpResponse> {
     debug!("{message}");
-    let body = json!({"rate_by_service":{"service:,env:":1}}).to_string();
-    Response::builder()
-        .status(status)
-        .body(http_common::Body::from(body))
+    let mut builder = Response::builder().status(status);
+    if let Some(content_type) = reply.content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    if let Some(version) = &reply.rates_version {
+        builder = builder.header(RATES_PAYLOAD_VERSION_HEADER, version);
+    }
+    builder.body(http_common::Body::from(reply.body.clone()))
 }
+
+/// The tracer's and the agent's version of the `rate_by_service` map.
+pub const RATES_PAYLOAD_VERSION_HEADER: &str = "Datadog-Rates-Payload-Version";
 
 /// Takes a request's header map, and verifies that the "content-length" and/or "Transfer-Encoding" header
 /// is present, valid, and less than the given max_content_length.
