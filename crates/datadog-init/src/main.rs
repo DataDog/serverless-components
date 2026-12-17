@@ -7,6 +7,7 @@
 
 mod core;
 mod env;
+mod health;
 mod lifecycle;
 mod settings;
 mod workload;
@@ -40,9 +41,14 @@ async fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let workload = workload::Workload::detect(env);
 
+    let has_key = settings::api_key(env("DD_API_KEY").as_deref()).is_some();
+    if let Some(port) = health::port(env("DD_HEALTH_PORT").as_deref()) {
+        health::start(port, has_key).await;
+    }
+
     // Without a key Go runs the app with no trace agent and DogStatsD off (the metrics agent,
     // once added, must not start either). Logs still pass through.
-    let agent = if settings::api_key(env("DD_API_KEY").as_deref()).is_none() {
+    let agent = if !has_key {
         warn!(
             "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
         );

@@ -6,11 +6,15 @@ license.workspace = true
 description = "Rust port of serverless-init: runs the user's app and the Datadog agent side by side"
 
 [dependencies]
+bytes = "1.10.1"
 datadog-trace-agent = { path = "../datadog-trace-agent" }
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 libdd-trace-utils = { workspace = true, features = ["https"] }
 time = { version = "0.3", features = ["formatting", "macros"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal", "net"] }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 

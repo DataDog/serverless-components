@@ -510,7 +510,11 @@ dependencies = [
 name = "datadog-init"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "datadog-trace-agent",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "libdd-trace-utils",
  "serde",
