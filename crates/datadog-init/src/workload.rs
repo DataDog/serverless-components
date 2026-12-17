@@ -21,6 +21,8 @@ pub struct MetricNames {
     pub start: Vec<String>,
     pub shutdown: Vec<String>,
     pub usage: String,
+    pub cpu_usage: String,
+    pub cpu_limit: String,
 }
 
 impl Workload {
@@ -93,6 +95,8 @@ impl Workload {
             start: both("cold_start"),
             shutdown: both("shutdown"),
             usage: format!("{prefix}enhanced.{suffix}"),
+            cpu_usage: format!("{prefix}enhanced.cpu.usage"),
+            cpu_limit: format!("{prefix}enhanced.cpu.limit"),
         }
     }
 

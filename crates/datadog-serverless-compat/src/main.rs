@@ -463,6 +463,7 @@ async fn start_dogstatsd_listener(
         queue_size: None,
         histograms_and_sets: false,
         drop_host_tag: false,
+        metric_names: None,
     };
 
     #[cfg(not(all(windows, feature = "windows-pipes")))]
@@ -475,6 +476,7 @@ async fn start_dogstatsd_listener(
         queue_size: None,
         histograms_and_sets: false,
         drop_host_tag: false,
+        metric_names: None,
     };
     let dogstatsd_cancel_token = tokio_util::sync::CancellationToken::new();
 

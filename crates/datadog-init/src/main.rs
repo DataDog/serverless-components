@@ -5,17 +5,24 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
 
+mod agent_log;
 #[cfg(test)]
 mod cases;
+mod cgroup;
 mod core;
 mod enhanced;
 mod env;
 mod health;
 mod lifecycle;
+mod logs;
 mod metadata;
 mod metrics;
+mod multiline;
+mod otlp;
+mod rules;
 mod settings;
 mod tags;
+mod tailer;
 mod workload;
 
 use tracing::{error, info, warn};
@@ -41,10 +48,10 @@ fn main() {
 
 async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     let env = |k: &str| std::env::var(k).ok();
-    tracing_subscriber::fmt()
-        .with_max_level(settings::log_level(env("DD_LOG_LEVEL").as_deref()))
-        .event_format(settings::GoFormat(mode.logger_name()))
-        .init();
+    // Go exits when its logger can't be set up, before it prints anything.
+    if !agent_log::init(env("DD_LOG_LEVEL").as_deref(), mode.logger_name()) {
+        return 1;
+    }
 
     let workload = workload::Workload::detect(env);
     if let Some(msg) = workload.unsupported_arch_message(std::env::consts::ARCH) {
@@ -96,11 +103,23 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
         (None, None, None)
     };
 
+    // Go starts the logs agent even without an API key.
+    let mut logs = logs::Logs::start(
+        &workload,
+        args.is_empty(),
+        api_key.as_deref().unwrap_or_default(),
+        env,
+    )
+    .inspect_err(|e| error!("datadog-init: logs agent not started: {e}"))
+    .ok();
+    // Only the in-process app has pipes to capture; the sidecar tails files.
+    let capture = logs.as_mut().and_then(logs::Logs::take_capture);
+
     // Both modes end with the same shutdown flush.
     let code = match mode {
         lifecycle::Mode::Sidecar => lifecycle::run_sidecar().await,
         lifecycle::Mode::InProcess => {
-            lifecycle::run_in_process(&args, lifecycle::listen_for_signals()).await
+            lifecycle::run_in_process(&args, lifecycle::listen_for_signals(), capture).await
         }
     };
     if let Some(agent) = agent {
@@ -112,6 +131,9 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     // Go's metadata stop hook gets a 250 ms grace.
     if let Some(metadata) = metadata {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), metadata).await;
+    }
+    if let Some(logs) = logs {
+        logs.shutdown().await;
     }
     code
 }

@@ -2,65 +2,81 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The agent's own metrics, like Go's `ServerlessMetricAgent` and enhanced-metrics collector:
-//! start and shutdown distributions, and a usage gauge every 3 s.
+//! start and shutdown distributions, and a usage gauge and CPU metrics every 3 s.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dogstatsd::aggregator::AggregatorHandle;
 use dogstatsd::metric::{Metric, MetricValue, SortedTags};
 use tokio::task::JoinHandle;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
+use crate::cgroup::{self, Cgroup};
 use crate::tags::MetricTags;
 use crate::workload::MetricNames;
 
 /// Go's enhanced-metrics collection interval.
-const USAGE_INTERVAL: Duration = Duration::from_secs(3);
+const COLLECT_INTERVAL: Duration = Duration::from_secs(3);
 
 pub struct Enhanced {
     handle: AggregatorHandle,
     names: MetricNames,
     enhanced: Option<SortedTags>,
     legacy: Option<SortedTags>,
-    usage: Option<SortedTags>,
-    usage_loop: JoinHandle<()>,
+    collector: Option<(Arc<Mutex<Collector>>, JoinHandle<()>)>,
 }
 
 impl Enhanced {
-    /// Sends the start metrics and starts the usage loop. `handle` is an aggregator with no
-    /// tags of its own.
+    /// Sends the start metrics and starts the collector. `handle` is an aggregator with no
+    /// tags of its own. Like Go, the collector (usage included) doesn't start without cgroups.
     pub fn start(handle: AggregatorHandle, names: MetricNames, tags: &MetricTags) -> Enhanced {
         let enhanced = sorted_tags(&tags.enhanced);
-        let legacy = sorted_tags(&tags.dogstatsd);
-        let usage = sorted_tags(&tags.usage);
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let collector = match Cgroup::detect(&read) {
+            Some(cgroup) => {
+                let c = Arc::new(Mutex::new(Collector {
+                    handle: handle.clone(),
+                    usage_name: names.usage.clone(),
+                    cpu_usage_name: names.cpu_usage.clone(),
+                    cpu_limit_name: names.cpu_limit.clone(),
+                    usage_tags: sorted_tags(&tags.usage),
+                    tags: enhanced.clone(),
+                    host_cpus: cgroup::host_cpus(&read),
+                    cgroup,
+                    previous: None,
+                }));
+                Some((c.clone(), tokio::spawn(collect_loop(c))))
+            }
+            None => {
+                warn!("Failed to initialize enhanced metrics collector: no cgroups found");
+                None
+            }
+        };
         let e = Enhanced {
-            usage_loop: tokio::spawn(usage_loop(
-                handle.clone(),
-                names.usage.clone(),
-                usage.clone(),
-            )),
             handle,
             names,
             enhanced,
-            legacy,
-            usage,
+            legacy: sorted_tags(&tags.dogstatsd),
+            collector,
         };
         e.send_distributions(&e.names.start);
         e
     }
 
-    /// Sends the shutdown metrics and one last usage gauge (Go's `Shutdown` then the
+    /// Sends the shutdown metrics, then the collector's last sample (Go's `Shutdown` then the
     /// collector's `Stop`).
     pub fn shutdown(&self) {
-        self.usage_loop.abort();
+        if let Some((_, task)) = &self.collector {
+            task.abort();
+        }
         self.send_distributions(&self.names.shutdown);
-        send(
-            &self.handle,
-            &self.names.usage,
-            MetricValue::gauge(1.0),
-            &self.usage,
-        );
+        if let Some((c, _)) = &self.collector
+            && let Ok(mut c) = c.lock()
+        {
+            c.collect();
+        }
     }
 
     /// The first name gets the enhanced tags, the legacy name the DogStatsD tags.
@@ -72,11 +88,51 @@ impl Enhanced {
     }
 }
 
-async fn usage_loop(handle: AggregatorHandle, name: String, tags: Option<SortedTags>) {
-    let mut ticks = tokio::time::interval(USAGE_INTERVAL);
+/// Go's enhanced-metrics collector: every 3 s, the usage gauge, then CPU usage and limit.
+struct Collector {
+    handle: AggregatorHandle,
+    usage_name: String,
+    cpu_usage_name: String,
+    cpu_limit_name: String,
+    usage_tags: Option<SortedTags>,
+    tags: Option<SortedTags>,
+    cgroup: Cgroup,
+    host_cpus: u64,
+    /// The last CPU total and when it was read.
+    previous: Option<(Option<u64>, Instant)>,
+}
+
+impl Collector {
+    fn collect(&mut self) {
+        let now = Instant::now();
+        let gauge = MetricValue::gauge(1.0);
+        send(&self.handle, &self.usage_name, gauge, &self.usage_tags);
+        let read = |p: &str| std::fs::read_to_string(p).ok();
+        let Some(stats) = self.cgroup.cpu_stats(&read) else {
+            return;
+        };
+        let (previous, elapsed) = match self.previous {
+            Some((total, at)) => (total, now.duration_since(at).as_secs_f64()),
+            None => (None, 0.0),
+        };
+        self.previous = Some((stats.total, now));
+        if let Some(usage) = cgroup::cpu_usage(stats.total, previous, elapsed) {
+            let value = MetricValue::distribution(usage);
+            send(&self.handle, &self.cpu_usage_name, value, &self.tags);
+        }
+        let limit = cgroup::cpu_limit(&stats, self.host_cpus);
+        let value = MetricValue::distribution(limit);
+        send(&self.handle, &self.cpu_limit_name, value, &self.tags);
+    }
+}
+
+async fn collect_loop(collector: Arc<Mutex<Collector>>) {
+    let mut ticks = tokio::time::interval(COLLECT_INTERVAL);
     loop {
         ticks.tick().await;
-        send(&handle, &name, MetricValue::gauge(1.0), &tags);
+        if let Ok(mut c) = collector.lock() {
+            c.collect();
+        }
     }
 }
 
@@ -94,7 +150,7 @@ fn sorted_tags(tags: &HashMap<String, String>) -> Option<SortedTags> {
         .ok()
 }
 
-/// Go reads `DD_ENHANCED_METRICS` with `strconv.ParseBool`: on by default, and off for any value
+/// Go reads `DD_ENHANCED_METRICS_ENABLED` (setting `enhanced_metrics`) as a bool: on by default, and off for any value
 /// it can't parse. An empty value counts as unset.
 pub fn enabled(value: Option<&str>) -> bool {
     match value {

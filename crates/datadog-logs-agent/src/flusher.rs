@@ -101,7 +101,10 @@ impl LogFlusher {
             let primary_url = primary_url.clone();
             async move {
                 // Primary endpoint — failures are tracked for cross-invocation retry.
-                let is_primary_datadog = matches!(self.config.mode, Destination::Datadog);
+                let is_primary_datadog = !matches!(
+                    self.config.mode,
+                    Destination::ObservabilityPipelinesWorker { .. }
+                );
                 let primary_result = self
                     .ship_batch(batch, &primary_url, primary_use_compression, &self.config.api_key, is_primary_datadog)
                     .await;
@@ -152,6 +155,7 @@ impl LogFlusher {
                 // OPW does not support compression
                 (url.clone(), false)
             }
+            Destination::DatadogUrl { url } => (url.clone(), self.config.use_compression),
         }
     }
 
@@ -409,6 +413,39 @@ mod tests {
             .expect("insert");
         let result = flusher.flush(vec![]).await;
         assert!(result.is_empty(), "OPW flush should return empty on 200");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_datadog_url_mode_sends_compressed_with_dd_protocol() {
+        let (service, handle) = AggregatorService::new();
+        let _task = tokio::spawn(service.run());
+
+        let mut mock_server = mockito::Server::new_async().await;
+        let mock = mock_server
+            .mock("POST", "/prefix/api/v2/logs")
+            .match_header("DD-API-KEY", "test-api-key")
+            .match_header("DD-PROTOCOL", "agent-json")
+            .match_header("Content-Encoding", "zstd")
+            .with_status(202)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let config = LogFlusherConfig {
+            mode: Destination::DatadogUrl {
+                url: format!("{}/prefix/api/v2/logs", mock_server.url()),
+            },
+            use_compression: true,
+            ..config_for_mock(&mock_server.url())
+        };
+        let client = reqwest::Client::builder().build().expect("client");
+        let flusher = LogFlusher::new(config, client, handle.clone());
+
+        handle
+            .insert_batch(vec![make_entry("log")])
+            .expect("insert");
+        assert!(flusher.flush(vec![]).await.is_empty());
         mock.assert_async().await;
     }
 

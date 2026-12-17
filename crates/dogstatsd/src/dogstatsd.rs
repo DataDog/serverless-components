@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::aggregator::AggregatorHandle;
 use crate::errors::ParseError;
 use crate::metric::{Metric, id, parse, parse_with_histograms_and_sets};
+use crate::metric_name::MetricNameRules;
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, error, trace, warn};
 
@@ -58,6 +59,8 @@ pub struct DogStatsDConfig {
     pub histograms_and_sets: bool,
     /// Remove `host:` tags from metrics, as the Go Agent does in serverless mode.
     pub drop_host_tag: bool,
+    /// The Go Agent's namespace and filter list rules. When set, `metric_namespace` is unused.
+    pub metric_names: Option<MetricNameRules>,
 }
 
 /// How received messages become metrics.
@@ -66,6 +69,7 @@ struct MessageRules {
     namespace: Option<String>,
     histograms_and_sets: bool,
     drop_host_tag: bool,
+    metric_names: Option<MetricNameRules>,
 }
 
 /// Represents the source of a DogStatsD message. Varies by transport method.
@@ -316,6 +320,7 @@ impl DogStatsD {
                 namespace: config.metric_namespace.clone(),
                 histograms_and_sets: config.histograms_and_sets,
                 drop_host_tag: config.drop_host_tag,
+                metric_names: config.metric_names.clone(),
             },
             buf_size,
             queue_size,
@@ -733,17 +738,21 @@ where
                 None
             }
         })
-        .map(|mut metric| {
+        .filter_map(|mut metric| {
             if rules.drop_host_tag
                 && let Some(tags) = metric.tags.as_mut()
             {
                 tags.remove_key("host");
                 metric.id = id(metric.name, &metric.tags, metric.timestamp);
             }
-            if let Some(ns) = rules.namespace.as_deref() {
+            if let Some(names) = &rules.metric_names {
+                let name = names.apply(&metric.name)?;
+                metric.name = ustr::Ustr::from(&name);
+                metric.id = id(metric.name, &metric.tags, metric.timestamp);
+            } else if let Some(ns) = rules.namespace.as_deref() {
                 prepend_namespace(ns, &mut metric);
             }
-            metric
+            Some(metric)
         })
         .collect();
     if !all_valid_metrics.is_empty() {
@@ -1197,6 +1206,12 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         let rules = MessageRules {
             histograms_and_sets: true,
             drop_host_tag: true,
+            metric_names: Some(MetricNameRules::new(
+                "ns",
+                vec![],
+                &["ns.s".to_string()],
+                false,
+            )),
             ..MessageRules::default()
         };
         let response = consume_with_rules("h:5|h|#host:a,k:v\ns:x|s\ng:1|g|#host:b", rules).await;
@@ -1208,13 +1223,12 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         got.sort();
         let kv = vec!["k:v".to_string()];
         let want = vec![
-            ("g".to_string(), vec![]),
-            ("h.95percentile".to_string(), kv.clone()),
-            ("h.avg".to_string(), kv.clone()),
-            ("h.count".to_string(), kv.clone()),
-            ("h.max".to_string(), kv.clone()),
-            ("h.median".to_string(), kv.clone()),
-            ("s".to_string(), vec![]),
+            ("ns.g".to_string(), vec![]),
+            ("ns.h.95percentile".to_string(), kv.clone()),
+            ("ns.h.avg".to_string(), kv.clone()),
+            ("ns.h.count".to_string(), kv.clone()),
+            ("ns.h.max".to_string(), kv.clone()),
+            ("ns.h.median".to_string(), kv.clone()),
         ];
         assert_eq!(got, want);
     }
@@ -1362,6 +1376,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
             queue_size: None,
             histograms_and_sets: false,
             drop_host_tag: false,
+            metric_names: None,
         };
 
         let dogstatsd = DogStatsD::new(&config, handle.clone(), cancel_token).await;
