@@ -7,16 +7,22 @@ use tokio::sync::{Mutex, mpsc::Receiver};
 use tracing::{debug, error};
 
 use http_body_util::BodyExt;
+use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use libdd_capabilities::http::{HttpClientCapability, HttpError};
 use libdd_capabilities::{MaybeSend, Request, Response, SleepCapability};
 use libdd_capabilities_impl::NativeSleepCapability;
 use libdd_networking::connector::Connector;
 use libdd_networking::http_common::{self, Body, GenericHttpClient};
+use libdd_trace_protobuf::pb;
+use libdd_trace_utils::send_with_retry::{CompressionStrategy, RetryStrategy, send_with_retry};
 use libdd_trace_utils::trace_utils;
 use libdd_trace_utils::trace_utils::SendData;
+use libdd_trace_utils::tracer_payload::TracerPayloadCollection;
+use prost::Message;
 
 use crate::aggregator::TraceAggregator;
 use crate::config::Config;
+use crate::idx;
 
 #[async_trait]
 pub trait TraceFlusher {
@@ -90,8 +96,24 @@ impl TraceFlusher for ServerlessTraceFlusher {
 
         // Retries are handled internally by SendData::send()
         for coalesced_traces in trace_utils::coalesce_send_data(traces) {
-            let result = coalesced_traces.send(&http_client).await;
-            match result.last_result {
+            let Some(body) = idx_agent_payload(&coalesced_traces, &self.config) else {
+                continue;
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-protobuf"),
+            );
+            let result = send_with_retry(
+                &http_client,
+                coalesced_traces.get_target(),
+                body,
+                &headers,
+                &RetryStrategy::default(),
+                CompressionStrategy::Zstd { level: 0 },
+            )
+            .await;
+            match result {
                 Ok(_) => debug!("Successfully flushed traces"),
                 Err(e) => {
                     error!("Error sending trace: {e:?}");
@@ -100,6 +122,27 @@ impl TraceFlusher for ServerlessTraceFlusher {
         }
     }
 }
+
+/// Go's v1 trace writer payload: an `AgentPayload` of idx tracer payloads with an empty
+/// hostname, the agent's env, and the samplers' target TPS. `None` when there is nothing to send.
+fn idx_agent_payload(send_data: &SendData, config: &Config) -> Option<Vec<u8>> {
+    let TracerPayloadCollection::V07(payloads) = send_data.get_payloads() else {
+        error!("Only v0.7 trace payloads can be flushed; dropping traces");
+        return None;
+    };
+    let agent_payload = pb::AgentPayload {
+        host_name: String::new(),
+        env: config.env.clone(),
+        target_tps: GO_PRIORITY_TARGET_TPS,
+        error_tps: config.error_sampler.target_tps,
+        idx_tracer_payloads: payloads.iter().map(idx::convert).collect(),
+        ..Default::default()
+    };
+    Some(agent_payload.encode_to_vec())
+}
+
+/// Go's default `apm_config.target_traces_per_second`, reported as the payload's target TPS.
+const GO_PRIORITY_TARGET_TPS: f64 = 10.0;
 
 #[derive(Clone)]
 struct ProxyHttpClient {

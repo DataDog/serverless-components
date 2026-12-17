@@ -6,7 +6,7 @@ mod common;
 use common::helpers::{
     create_client_span_with_peer_tag_payload, create_pubsub_spans_payload,
     create_test_client_stats_payload, create_test_trace_payload,
-    create_trace_with_span_kind_children_payload, send_tcp_request,
+    create_trace_with_span_kind_children_payload, idx_chunks, send_tcp_request,
 };
 use common::mocks::{MockEnvVerifier, MockStatsFlusher, MockStatsProcessor, MockTraceFlusher};
 use datadog_mock_intake::{
@@ -1308,10 +1308,8 @@ async fn test_mini_agent_dual_transport_with_real_flushers() {
     // decoded trace payloads.
     let has_service = |service: &str| {
         mock_intake.trace_payloads().iter().any(|payload| {
-            payload
-                .tracer_payloads
+            idx_chunks(payload)
                 .iter()
-                .flat_map(|tp| tp.chunks.iter())
                 .flat_map(|chunk| chunk.spans.iter())
                 .any(|span| span.service == service)
         })
@@ -1469,16 +1467,14 @@ async fn verify_error_rescue_outbound_payload_and_stats(feature: bool) {
     );
     let mut chunks_by_root_name: HashMap<String, TraceChunk> = HashMap::new();
     for agent_payload in trace_payloads {
-        for tracer_payload in agent_payload.tracer_payloads {
-            for chunk in tracer_payload.chunks {
-                let root_name = chunk
-                    .spans
-                    .iter()
-                    .find(|s| s.parent_id == 0)
-                    .map(|s| s.name.clone())
-                    .expect("chunk has a root span");
-                chunks_by_root_name.insert(root_name, chunk);
-            }
+        for chunk in idx_chunks(&agent_payload) {
+            let root_name = chunk
+                .spans
+                .iter()
+                .find(|s| s.parent_id == 0)
+                .map(|s| s.name.clone())
+                .expect("chunk has a root span");
+            chunks_by_root_name.insert(root_name, chunk);
         }
     }
 
