@@ -109,3 +109,17 @@ jobs:
           else
             cargo nextest run --workspace
           fi
+
+  test-fips:
+    name: Test datadog-fips (FIPS)
+    needs: setup
+    # The datadog-fips crate is only supported on Linux.
+    if: ${{ startsWith(inputs.runner, 'ubuntu') }}
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: taiki-e/install-action@9ba3ac3fd006a70c6e186a683577abc1ccf0ff3a # v2.54.0
+        with:
+          tool: nextest@0.9
+      - shell: bash
+        run: cargo nextest run -p datadog-fips --no-default-features --features fips
