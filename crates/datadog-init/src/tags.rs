@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use crate::gcp::GcpMetadata;
 use crate::workload::Workload;
 
 /// The build's version, like Go's `currentExtensionVersion`, which defaults to `xxx`.
@@ -113,7 +114,7 @@ impl MetricTags {
 }
 
 /// Go's `GetEnhancedMetricTags`: the workload's base set and usage set, built from its cloud
-/// tags, with missing values as `unknown`. Only Container Apps and App Service are built so far.
+/// tags, with missing values as `unknown`. Cloud Run jobs and MicroVM are not built yet.
 fn enhanced_sets(
     workload: &Workload,
     cloud: &HashMap<String, String>,
@@ -133,6 +134,16 @@ fn enhanced_sets(
                 ("subscription_id", "subscription_id"),
             ],
             ("replica", "replica_name"),
+        ),
+        Workload::CloudRun { .. } => (
+            &[
+                ("location", "location"),
+                ("origin", "origin"),
+                ("project_id", "project_id"),
+                ("revision_name", "revision_name"),
+                ("service_name", "service_name"),
+            ],
+            ("instance", "container_id"),
         ),
         Workload::AppService => (
             &[
@@ -199,12 +210,13 @@ pub fn origin(workload: &Workload) -> &'static str {
     }
 }
 
-/// The workload's own tags. Only Container Apps and App Service are built so far.
+/// The workload's own tags. Cloud Run jobs and MicroVM are not built yet.
 fn cloud_tags(
     workload: &Workload,
     get: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     match workload {
+        Workload::CloudRun { function, gcp } => cloud_run_tags(*function, gcp, get),
         Workload::ContainerApp { .. } => container_app_tags(get),
         Workload::AppService => app_service_tags(get),
         _ => HashMap::new(),
@@ -290,6 +302,63 @@ fn linux_runtime(get: impl Fn(&str) -> Option<String>) -> &'static str {
     }
 }
 
+/// Go's `CloudRun.GetTags`: the metadata values and the non-empty `K_*` values, each bare and
+/// with the `gcr.` (service) or `gcrfx.` (gen 2 function) prefix, plus the resource name when
+/// all of its parts are known.
+pub(crate) fn cloud_run_tags(
+    function: bool,
+    gcp: &GcpMetadata,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let prefix = if function { "gcrfx." } else { "gcr." };
+    let var = |k: &str| get(k).filter(|v| !v.is_empty());
+    let origin = origin(&Workload::CloudRun {
+        function,
+        gcp: GcpMetadata::default(),
+    });
+    let mut tags: HashMap<String, String> = [
+        ("origin".to_string(), origin.to_string()),
+        ("_dd.origin".to_string(), origin.to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let pairs = [
+        ("container_id", gcp.container_id.clone()),
+        ("location", gcp.location.clone()),
+        ("project_id", gcp.project_id.clone()),
+        ("revision_name", var("K_REVISION")),
+        ("service_name", var("K_SERVICE")),
+        ("configuration_name", var("K_CONFIGURATION")),
+    ];
+    for (key, value) in pairs {
+        if let Some(v) = value {
+            tags.insert(key.to_string(), v.clone());
+            tags.insert(format!("{prefix}{key}"), v);
+        }
+    }
+    let service_id = match (&gcp.project_id, &gcp.location, var("K_SERVICE")) {
+        (Some(p), Some(l), Some(s)) => Some(format!("projects/{p}/locations/{l}/services/{s}")),
+        _ => None,
+    };
+    if function {
+        if let Some(target) = var("FUNCTION_TARGET") {
+            tags.insert("gcrfx.build_function_target".to_string(), target);
+        }
+        if let Some(signature) = var("FUNCTION_SIGNATURE_TYPE") {
+            tags.insert("gcrfx.function_signature_type".to_string(), signature);
+        }
+        if let (Some(id), Some(target)) = (service_id, var("FUNCTION_TARGET")) {
+            tags.insert(
+                "gcrfx.resource_name".to_string(),
+                format!("{id}/functions/{target}"),
+            );
+        }
+    } else if let Some(id) = service_id {
+        tags.insert("gcr.resource_name".to_string(), id);
+    }
+    tags
+}
+
 /// Go's `ContainerApp.GetTags`.
 fn container_app_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
     let var = |k: &str| get(k).unwrap_or_default();
@@ -362,6 +431,86 @@ mod tests {
                 serde_yaml::from_value(c.expected["tags"].clone()).unwrap();
             assert_eq!(got, want, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn cloud_run_tags() {
+        let gcp = GcpMetadata {
+            container_id: Some("id1".to_string()),
+            location: Some("us-east1".to_string()),
+            project_id: Some("proj".to_string()),
+        };
+        let vars: Env = &[
+            ("K_SERVICE", "Svc"),
+            ("K_REVISION", "Svc-01"),
+            ("K_CONFIGURATION", ""),
+            ("FUNCTION_TARGET", "handler"),
+            ("FUNCTION_SIGNATURE_TYPE", "http"),
+        ];
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let common = [
+            ("origin", "cloudrun"),
+            ("_dd.origin", "cloudrun"),
+            ("container_id", "id1"),
+            ("location", "us-east1"),
+            ("project_id", "proj"),
+            ("revision_name", "Svc-01"),
+            ("service_name", "Svc"),
+        ];
+        // A service: gcr. copies and the service resource name; the empty K_CONFIGURATION is
+        // left out and FUNCTION_* are ignored.
+        let mut service = map(&common);
+        service.extend(map(&[
+            ("gcr.container_id", "id1"),
+            ("gcr.location", "us-east1"),
+            ("gcr.project_id", "proj"),
+            ("gcr.revision_name", "Svc-01"),
+            ("gcr.service_name", "Svc"),
+            (
+                "gcr.resource_name",
+                "projects/proj/locations/us-east1/services/Svc",
+            ),
+        ]));
+        assert_eq!(
+            sorted(super::cloud_run_tags(false, &gcp, lookup(vars))),
+            service
+        );
+        let mut function = map(&common);
+        function.extend(map(&[
+            ("gcrfx.container_id", "id1"),
+            ("gcrfx.location", "us-east1"),
+            ("gcrfx.project_id", "proj"),
+            ("gcrfx.revision_name", "Svc-01"),
+            ("gcrfx.service_name", "Svc"),
+            ("gcrfx.build_function_target", "handler"),
+            ("gcrfx.function_signature_type", "http"),
+            (
+                "gcrfx.resource_name",
+                "projects/proj/locations/us-east1/services/Svc/functions/handler",
+            ),
+        ]));
+        assert_eq!(
+            sorted(super::cloud_run_tags(true, &gcp, lookup(vars))),
+            function
+        );
+        // No metadata: no metadata tags and no resource name.
+        let none = super::cloud_run_tags(false, &GcpMetadata::default(), lookup(vars));
+        assert_eq!(
+            sorted(none),
+            map(&[
+                ("origin", "cloudrun"),
+                ("_dd.origin", "cloudrun"),
+                ("revision_name", "Svc-01"),
+                ("gcr.revision_name", "Svc-01"),
+                ("service_name", "Svc"),
+                ("gcr.service_name", "Svc"),
+            ])
+        );
     }
 
     #[test]

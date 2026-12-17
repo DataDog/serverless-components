@@ -12,6 +12,7 @@ mod cgroup;
 mod core;
 mod enhanced;
 mod env;
+mod gcp;
 mod health;
 mod lifecycle;
 mod logs;
@@ -55,7 +56,7 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
         return 1;
     }
 
-    let workload = workload::Workload::detect(env);
+    let mut workload = workload::Workload::detect(env);
     if let Some(msg) = workload.unsupported_arch_message(std::env::consts::ARCH) {
         error!("{msg}");
     }
@@ -63,6 +64,8 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     if workload.init_fails(env) {
         return 1;
     }
+
+    workload.resolve_gcp(gcp::BASE_URL).await;
 
     let api_key = settings::api_key(env("DD_API_KEY").as_deref());
     let has_key = api_key.is_some();

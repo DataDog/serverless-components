@@ -3,13 +3,21 @@
 
 //! Detects which cloud workload the agent runs in.
 
+use crate::gcp::GcpMetadata;
+
 /// The cloud workload, detected from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workload {
     MicroVm,
-    CloudRun { function: bool },
+    /// `gcp` is filled in by `resolve_gcp` (the metadata server lookup) after detection.
+    CloudRun {
+        function: bool,
+        gcp: GcpMetadata,
+    },
     CloudRunJob,
-    ContainerApp { name: String },
+    ContainerApp {
+        name: String,
+    },
     AppService,
     Local,
 }
@@ -35,6 +43,7 @@ impl Workload {
         } else if set("K_SERVICE") {
             Workload::CloudRun {
                 function: set("FUNCTION_TARGET"),
+                gcp: GcpMetadata::default(),
             }
         } else if set("CLOUD_RUN_JOB") {
             Workload::CloudRunJob
@@ -44,6 +53,13 @@ impl Workload {
             Workload::AppService
         } else {
             Workload::Local
+        }
+    }
+
+    /// Looks up the GCP metadata for Cloud Run, once, as Go's first `GetTags` does.
+    pub async fn resolve_gcp(&mut self, base: &str) {
+        if let Workload::CloudRun { gcp, .. } = self {
+            *gcp = crate::gcp::fetch(base).await;
         }
     }
 
@@ -147,8 +163,10 @@ mod tests {
     fn go_name(w: &Workload) -> &'static str {
         match w {
             Workload::MicroVm => "microvm",
-            Workload::CloudRun { function: false } => "cloud_run",
-            Workload::CloudRun { function: true } => "cloud_run_function",
+            Workload::CloudRun {
+                function: false, ..
+            } => "cloud_run",
+            Workload::CloudRun { function: true, .. } => "cloud_run_function",
             Workload::CloudRunJob => "cloud_run_job",
             Workload::ContainerApp { .. } => "container_app",
             Workload::AppService => "app_service",

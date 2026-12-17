@@ -30,6 +30,7 @@ pub struct Identity {
     pub region: String,
     pub azure_subscription_id: String,
     pub azure_resource_group: String,
+    pub gcp_project_id: String,
     /// Raw runtime values in priority order, before the wrapped command's runtime.
     pub runtime_candidates: Vec<String>,
 }
@@ -74,7 +75,7 @@ pub fn identity(workload: &Workload, get: impl Fn(&str) -> Option<String>) -> Op
                 region,
                 azure_subscription_id: sub,
                 azure_resource_group: rg,
-                runtime_candidates: Vec::new(),
+                ..Identity::default()
             }
         }
         // Go's `AppService.GetMetadata`: a web app's ARM ID is lowercased (payload only), a
@@ -100,10 +101,41 @@ pub fn identity(workload: &Workload, get: impl Fn(&str) -> Option<String>) -> Op
                 region: var("REGION_NAME"),
                 azure_subscription_id: tag("aas.subscription.id"),
                 azure_resource_group: tag("aas.resource.group"),
+                gcp_project_id: String::new(),
                 runtime_candidates: vec![
                     var("FUNCTIONS_WORKER_RUNTIME"),
                     stack_runtime(&var("WEBSITE_STACK")).to_string(),
                 ],
+            }
+        }
+        // Go's `CloudRun.GetMetadata`: the regional revision, with its service as the parent
+        // (not a prefix of it). Every part must be known.
+        Workload::CloudRun { function, gcp } => {
+            let project = gcp.project_id.clone().unwrap_or_default();
+            let region = gcp.location.clone().unwrap_or_default();
+            let (service, revision) = (var("K_SERVICE"), var("K_REVISION"));
+            let known = !project.is_empty() && !region.is_empty() && !service.is_empty();
+            let base = format!("//run.googleapis.com/projects/{project}/locations/{region}");
+            Identity {
+                workload_type: if *function {
+                    "cloud_run_function"
+                } else {
+                    "cloud_run_service"
+                },
+                resource_id: if known && !revision.is_empty() {
+                    format!("{base}/revisions/{revision}")
+                } else {
+                    String::new()
+                },
+                parent_resource_id: if known {
+                    format!("{base}/services/{service}")
+                } else {
+                    String::new()
+                },
+                resource_name: service,
+                region,
+                gcp_project_id: project,
+                ..Identity::default()
             }
         }
         _ => return None,
@@ -224,7 +256,7 @@ pub fn fields(
         ("workload_type", identity.workload_type.to_string()),
         ("parent_resource_id", identity.parent_resource_id.clone()),
         ("region", identity.region.clone()),
-        ("gcp_project_id", String::new()),
+        ("gcp_project_id", identity.gcp_project_id.clone()),
         ("aws_account_id", String::new()),
         (
             "azure_subscription_id",
@@ -428,6 +460,64 @@ mod tests {
             }
         }
         assert_eq!(identity(&Workload::Local, lookup(&full)), None);
+    }
+
+    #[test]
+    fn cloud_run_identity() {
+        use crate::gcp::GcpMetadata;
+        let known = GcpMetadata {
+            container_id: None,
+            location: Some("us-east1".to_string()),
+            project_id: Some("proj".to_string()),
+        };
+        let vars = [("K_SERVICE", "Svc"), ("K_REVISION", "Svc-01")];
+        let base = "//run.googleapis.com/projects/proj/locations/us-east1";
+        // (function, metadata, env) -> (type, resource ID, parent) or None for no identity
+        type Case<'a> = (
+            bool,
+            &'a GcpMetadata,
+            &'a [(&'a str, &'a str)],
+            Option<(&'a str, String, String)>,
+        );
+        let cases: [Case; 4] = [
+            (
+                false,
+                &known,
+                &vars,
+                Some((
+                    "cloud_run_service",
+                    format!("{base}/revisions/Svc-01"),
+                    format!("{base}/services/Svc"),
+                )),
+            ),
+            (
+                true,
+                &known,
+                &vars,
+                Some((
+                    "cloud_run_function",
+                    format!("{base}/revisions/Svc-01"),
+                    format!("{base}/services/Svc"),
+                )),
+            ),
+            (false, &known, &[("K_SERVICE", "Svc")], None),
+            (false, &GcpMetadata::default(), &vars, None),
+        ];
+        for (function, gcp, env, want) in cases {
+            let w = Workload::CloudRun {
+                function,
+                gcp: gcp.clone(),
+            };
+            let got = identity(&w, lookup(env)).map(|i| {
+                assert_eq!(
+                    (i.resource_name.as_str(), i.region.as_str()),
+                    ("Svc", "us-east1")
+                );
+                assert_eq!(i.gcp_project_id, "proj");
+                (i.workload_type, i.resource_id, i.parent_resource_id)
+            });
+            assert_eq!(got, want, "{function} {gcp:?} {env:?}");
+        }
     }
 
     #[test]
