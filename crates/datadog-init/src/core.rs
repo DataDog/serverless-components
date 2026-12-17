@@ -15,20 +15,24 @@ use datadog_trace_agent::{
 };
 use libdd_trace_utils::trace_utils::EnvironmentType;
 use tokio::sync::Mutex;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::workload::Workload;
 
 /// Lets traces received just before exit reach the aggregator.
 const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
 
+/// How long to wait for the trace agent to listen before starting the app anyway.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct Agent {
     trace_flusher: Arc<ServerlessTraceFlusher>,
 }
 
 impl Agent {
-    /// Starts the trace agent in the background.
-    pub fn start(workload: &Workload) -> Result<Agent, Box<dyn std::error::Error>> {
+    /// Starts the trace agent in the background and returns once it accepts connections, so
+    /// the app's first span is answered (Go starts the app after its agent components).
+    pub async fn start(workload: &Workload) -> Result<Agent, Box<dyn std::error::Error>> {
         // libdd-trace-utils has no Container Apps type yet. AzureSpringApp is the
         // closest: no cloud metadata call and no function tags.
         let config = Arc::new(Config::new_for_env(
@@ -54,6 +58,7 @@ impl Agent {
             proxy_flusher: Arc::new(proxy_flusher::ProxyFlusher::new(Arc::clone(&config))),
         };
 
+        let port = config.dd_apm_receiver_port;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let _keep_open = shutdown_tx;
@@ -61,6 +66,11 @@ impl Agent {
                 error!("datadog-init: trace agent stopped: {e:?}");
             }
         });
+        if !wait_for_listener(port, LISTEN_TIMEOUT).await {
+            warn!(
+                "datadog-init: trace agent not listening on port {port} after {LISTEN_TIMEOUT:?}"
+            );
+        }
         Ok(Agent { trace_flusher })
     }
 
@@ -68,5 +78,32 @@ impl Agent {
     pub async fn flush(&self) {
         tokio::time::sleep(AGGREGATOR_SETTLE).await;
         self.trace_flusher.flush().await;
+    }
+}
+
+/// Polls until something accepts TCP connections on localhost `port`, or `timeout` passes.
+async fn wait_for_listener(port: u16, timeout: Duration) -> bool {
+    let poll = async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(timeout, poll).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_for_listener_sees_a_bound_port_and_times_out_on_a_free_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap().port();
+        assert!(wait_for_listener(bound, Duration::from_secs(1)).await);
+        drop(listener);
+        assert!(!wait_for_listener(bound, Duration::from_millis(50)).await);
     }
 }

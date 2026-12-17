@@ -20,7 +20,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let workload = workload::Workload::detect(|k| std::env::var(k).ok());
 
-    let agent = match core::Agent::start(&workload) {
+    let agent = match core::Agent::start(&workload).await {
         Ok(a) => Some(a),
         Err(e) => {
             error!("datadog-init: trace agent not started: {e}");
