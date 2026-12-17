@@ -9,6 +9,7 @@
 mod cases;
 mod core;
 mod lifecycle;
+mod tags;
 mod workload;
 
 use tracing::error;
@@ -30,7 +31,12 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let agent = match core::Agent::start(&workload) {
+    // Go runs as a sidecar when it gets no arguments.
+    let span_modifier = datadog_trace_agent::trace_processor::SpanModifier {
+        origin: tags::origin(&workload).to_string(),
+        tags: tags::trace_tags(&workload, args.is_empty(), env),
+    };
+    let agent = match core::Agent::start(&workload, span_modifier) {
         Ok(a) => Some(a),
         Err(e) => {
             error!("datadog-init: trace agent not started: {e}");

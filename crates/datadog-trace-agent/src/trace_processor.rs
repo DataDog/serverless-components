@@ -30,6 +30,36 @@ use crate::{
 };
 
 const TRACER_PAYLOAD_FUNCTION_TAGS_TAG_KEY: &str = "_dd.tags.function";
+const DD_ORIGIN_KEY: &str = "_dd.origin";
+
+/// Go serverless-init's span modifier. When the config has one, it replaces the
+/// `env_type` origin tags on the root span: every span gets `_dd.origin` = `origin` if it has
+/// none, the chunk gets `origin` if it has none, and every span gets `tags` (overwriting the
+/// tracer's values; a `_dd.origin` key in `tags` is ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpanModifier {
+    pub origin: String,
+    pub tags: std::collections::HashMap<String, String>,
+}
+
+impl SpanModifier {
+    pub fn modify(&self, chunk: &mut pb::TraceChunk) {
+        if chunk.origin.is_empty() {
+            chunk.origin = self.origin.clone();
+        }
+        for span in chunk.spans.iter_mut() {
+            if span.meta.get(DD_ORIGIN_KEY).is_none_or(String::is_empty) {
+                span.meta
+                    .insert(DD_ORIGIN_KEY.to_string(), self.origin.clone());
+            }
+            for (k, v) in &self.tags {
+                if k != DD_ORIGIN_KEY {
+                    span.meta.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+}
 
 /// The root-span metric used for error rescue without priority promotion.
 /// A positive value signals error sampling; backend retention also depends on
@@ -121,11 +151,14 @@ impl TraceChunkProcessor for ChunkProcessor {
         // Clone app_name once instead of once per span
         let app_name = self.config.app_name.clone();
 
-        trace_utils::set_serverless_root_span_tags(
-            &mut chunk.spans[root_span_index],
-            app_name.clone(),
-            &self.config.env_type,
-        );
+        match &self.config.span_modifier {
+            Some(modifier) => modifier.modify(chunk),
+            None => trace_utils::set_serverless_root_span_tags(
+                &mut chunk.spans[root_span_index],
+                app_name.clone(),
+                &self.config.env_type,
+            ),
+        }
         for span in chunk.spans.iter_mut() {
             trace_utils::enrich_span_with_mini_agent_metadata(span, &self.mini_agent_metadata);
             trace_utils::enrich_span_with_azure_function_metadata(span);
@@ -627,6 +660,7 @@ mod tests {
             experimental_features_enabled: false,
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
+            span_modifier: None,
             agent_stats_computation_enabled: false,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
@@ -1729,6 +1763,51 @@ mod tests {
                 ),
                 rescued.then_some(1.0)
             );
+        }
+    }
+
+    #[test]
+    fn test_span_modifier() {
+        let modifier = trace_processor::SpanModifier {
+            origin: "containerapp".to_string(),
+            tags: HashMap::from([
+                ("env".to_string(), "prod".to_string()),
+                ("_dd.origin".to_string(), "ignored".to_string()),
+            ]),
+        };
+        // (chunk origin, span meta) -> (chunk origin, span meta)
+        type Meta<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Meta, &str, Meta); 3] = [
+            (
+                "",
+                &[],
+                "containerapp",
+                &[("_dd.origin", "containerapp"), ("env", "prod")],
+            ),
+            (
+                "rum",
+                &[("_dd.origin", "rum"), ("env", "dev"), ("keep", "1")],
+                "rum",
+                &[("_dd.origin", "rum"), ("env", "prod"), ("keep", "1")],
+            ),
+            (
+                "",
+                &[("_dd.origin", "")],
+                "containerapp",
+                &[("_dd.origin", "containerapp"), ("env", "prod")],
+            ),
+        ];
+        let to_map = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        for (origin, meta, want_origin, want_meta) in cases {
+            let mut chunk = make_chunk(vec![make_span(to_map(meta))]);
+            chunk.origin = origin.to_string();
+            modifier.modify(&mut chunk);
+            assert_eq!(chunk.origin, want_origin, "{meta:?}");
+            assert_eq!(chunk.spans[0].meta, to_map(want_meta), "{meta:?}");
         }
     }
 }
