@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use crate::gcp::GcpMetadata;
 use crate::workload::Workload;
 
-/// The build's version, like Go's `currentExtensionVersion`, which defaults to `xxx`.
-pub(crate) const VERSION: &str = match option_env!("DATADOG_INIT_VERSION") {
+/// The build's version, set at compile time by `DD_SERVERLESS_INIT_VERSION` (as serverless-init-ci
+/// passes it), like Go's `currentExtensionVersion`, which defaults to `xxx`.
+pub(crate) const VERSION: &str = match option_env!("DD_SERVERLESS_INIT_VERSION") {
     Some(v) => v,
     None => "xxx",
 };
