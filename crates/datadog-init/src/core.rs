@@ -97,6 +97,8 @@ impl Agent {
         config.agent_stats_computation_enabled =
             !crate::metrics::parse_bool(get("DD_SERVERLESS_INIT_DISABLE_TRACE_STATS").as_deref());
         config.forward_client_stats = true;
+        config.discard_internal_spans = true;
+        config.drop_unsampled = true;
         config.additional_metric_tags =
             span_derived_primary_tags(get("DD_APM_SPAN_DERIVED_PRIMARY_TAGS").as_deref());
         let config = Arc::new(config);
@@ -182,6 +184,20 @@ mod tests {
         ];
         for (raw, want) in cases {
             assert_eq!(span_derived_primary_tags(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn internal_span_filter_cases() {
+        for c in crate::cases::load("traces.internal-span-filter") {
+            let meta = c.input.meta.into_iter().collect();
+            let want = c.expected["dropped"].as_bool().unwrap();
+            assert_eq!(
+                datadog_trace_agent::span_filters::is_internal_span(&meta),
+                want,
+                "{}",
+                c.name
+            );
         }
     }
 }

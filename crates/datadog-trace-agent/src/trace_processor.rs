@@ -28,6 +28,7 @@ use crate::{
     config::{Config, resolve_payload_env},
     http_utils::{self, log_and_create_http_response, log_and_create_traces_success_http_response},
     receiver::{self, TraceReply, TraceVersion},
+    span_filters,
     stats_concentrator_service::StatsConcentratorHandle,
 };
 
@@ -515,8 +516,8 @@ impl TraceProcessor for ServerlessTraceProcessor {
         // crate)
         let receiver::Decoded {
             body_size,
-            traces,
-            chunk_fields,
+            mut traces,
+            mut chunk_fields,
         } = match receiver::decode(version, body).await {
             Ok(res) => res,
             Err(err) => {
@@ -533,6 +534,10 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 "Error processing traces: Payload too large",
                 StatusCode::PAYLOAD_TOO_LARGE,
             );
+        }
+
+        if config.discard_internal_spans {
+            span_filters::discard_internal_spans(&mut traces, &mut chunk_fields);
         }
 
         let mut payload = match trace_utils::collect_pb_trace_chunks(
@@ -559,6 +564,11 @@ impl TraceProcessor for ServerlessTraceProcessor {
             && let [tp] = tracer_payloads.as_mut_slice()
         {
             receiver::apply_chunk_fields(&mut tp.chunks, fields);
+        }
+        if let TracerPayloadCollection::V07(tracer_payloads) = &mut payload {
+            for tp in tracer_payloads.iter_mut() {
+                config.ignore_resources.retain_allowed(&mut tp.chunks);
+            }
         }
         self.count_priorities(&payload);
 
@@ -588,6 +598,15 @@ impl TraceProcessor for ServerlessTraceProcessor {
         // rescue stamping, and before payload splitting so the inserted metric is
         // included in the recomputed outbound size.
         self.apply_error_rescue(&mut payload, &config).await;
+
+        if let TracerPayloadCollection::V07(tracer_payloads) = &mut payload {
+            if config.drop_unsampled {
+                for tp in tracer_payloads.iter_mut() {
+                    tp.chunks.retain(|c| !span_filters::sampled_out(c));
+                }
+            }
+            tracer_payloads.retain(|tp| !tp.chunks.is_empty());
+        }
 
         let pieces: Vec<(TracerPayloadCollection, usize)> = match payload {
             TracerPayloadCollection::V07(payloads) => {
@@ -733,6 +752,9 @@ mod tests {
             client_drop_p0s: None,
             profiling_extra_tags: None,
             forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: Default::default(),
             agent_stats_computation_enabled: false,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,

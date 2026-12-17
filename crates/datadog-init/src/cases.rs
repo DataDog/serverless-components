@@ -24,6 +24,8 @@ pub struct Case {
 pub struct Input {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 pub fn load(id: &str) -> Vec<Case> {

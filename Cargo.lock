@@ -705,6 +705,7 @@ dependencies = [
  "libdd-trace-utils 17.0.0",
  "libdd-types",
  "prost",
+ "regex",
  "reqwest",
  "rmp-serde",
  "serde",

@@ -215,6 +215,12 @@ pub struct Config {
     /// Go agent behavior, set by datadog-init: tracer stats from /v0.6/stats are forwarded
     /// even when the agent computes stats itself.
     pub forward_client_stats: bool,
+    /// Set by datadog-init: Go serverless's agent-internal span filter.
+    pub discard_internal_spans: bool,
+    /// Set by datadog-init: chunks the samplers did not keep are not sent.
+    pub drop_unsampled: bool,
+    /// From `DD_APM_IGNORE_RESOURCES`.
+    pub ignore_resources: crate::span_filters::IgnoreResources,
 }
 
 impl Config {
@@ -408,6 +414,11 @@ impl Config {
             client_drop_p0s: None,
             profiling_extra_tags: None,
             forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: crate::span_filters::IgnoreResources::from_env_value(
+                &env::var("DD_APM_IGNORE_RESOURCES").unwrap_or_default(),
+            ),
         })
     }
 }
@@ -1185,6 +1196,9 @@ pub mod test_helpers {
             client_drop_p0s: None,
             profiling_extra_tags: None,
             forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: Default::default(),
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
