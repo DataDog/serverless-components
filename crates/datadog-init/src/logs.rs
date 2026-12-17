@@ -169,7 +169,7 @@ impl Shaper {
 /// `serverless` origin and agent version headers, `identity` for uncompressed batches and the
 /// timestamp headers.
 fn go_format(kind: CompressionKind) -> IntakeFormat {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = crate::core::GO_AGENT_VERSION;
     IntakeFormat {
         compression_kind: kind,
         protocol: None,
