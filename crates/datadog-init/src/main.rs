@@ -8,6 +8,7 @@
 #[cfg(test)]
 mod cases;
 mod core;
+mod enhanced;
 mod lifecycle;
 mod metrics;
 mod tags;
@@ -48,7 +49,8 @@ async fn main() {
         let agent = core::Agent::start(&workload, span_modifier)
             .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
             .ok();
-        let metrics = metrics::Metrics::start(api_key, env)
+        let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);
+        let metrics = metrics::Metrics::start(api_key, workload.metric_names(), &metric_tags, env)
             .await
             .inspect_err(|e| error!("datadog-init: DogStatsD not started: {e}"))
             .ok();
@@ -61,7 +63,7 @@ async fn main() {
         agent.flush().await;
     }
     if let Some(metrics) = metrics {
-        metrics.flush().await;
+        metrics.shutdown().await;
     }
     std::process::exit(code);
 }

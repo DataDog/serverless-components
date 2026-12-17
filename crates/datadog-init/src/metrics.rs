@@ -18,8 +18,12 @@ use dogstatsd::{
     },
     dogstatsd::{DogStatsD, DogStatsDConfig},
     flusher::{Flusher, FlusherConfig},
-    metric::EMPTY_TAGS,
+    metric::{EMPTY_TAGS, SortedTags},
 };
+
+use crate::enhanced::{self, Enhanced};
+use crate::tags::MetricTags;
+use crate::workload::MetricNames;
 use tracing::{debug, error};
 
 const DEFAULT_PORT: u16 = 8125;
@@ -32,31 +36,58 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Metrics {
-    flusher: Flusher,
+    flushers: Vec<Flusher>,
+    enhanced: Option<Enhanced>,
 }
 
 impl Metrics {
     /// Starts DogStatsD and the periodic flush in the background.
+    /// DogStatsD metrics get the agent's DogStatsD tags; the agent's own metrics (when
+    /// `DD_ENHANCED_METRICS` allows) go through a second aggregator with no tags of its own.
     pub async fn start(
         api_key: &str,
+        names: MetricNames,
+        tags: &MetricTags,
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Metrics, Box<dyn std::error::Error>> {
-        let (service, handle) = AggregatorService::new(EMPTY_TAGS, CONTEXTS)?;
+        let dogstatsd_tags = SortedTags::parse(
+            &tags
+                .dogstatsd
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .unwrap_or(EMPTY_TAGS);
+        let (service, handle) = AggregatorService::new(dogstatsd_tags, CONTEXTS)?;
         tokio::spawn(service.run());
 
         let mut client = create_reqwest_client_builder()?.timeout(HTTP_TIMEOUT);
         if let Some(proxy) = get("DD_PROXY_HTTPS").filter(|p| !p.is_empty()) {
             client = client.proxy(reqwest::Proxy::https(proxy)?);
         }
-        let flusher = Flusher::new(FlusherConfig {
-            api_key_factory: Arc::new(ApiKeyFactory::new(api_key)),
-            aggregator_handle: handle.clone(),
-            metrics_intake_url_prefix: intake_url_prefix(&get)?,
-            client: client.build()?,
-            retry_strategy: RetryStrategy::LinearBackoff(3, 1),
-            compression_level: None,
-            series_format: SeriesFormat::Protobuf,
-        });
+        let api_key_factory = Arc::new(ApiKeyFactory::new(api_key));
+        let intake = intake_url_prefix(&get)?;
+        let client = client.build()?;
+        let new_flusher = |aggregator_handle| {
+            Flusher::new(FlusherConfig {
+                api_key_factory: api_key_factory.clone(),
+                aggregator_handle,
+                metrics_intake_url_prefix: intake.clone(),
+                client: client.clone(),
+                retry_strategy: RetryStrategy::LinearBackoff(3, 1),
+                compression_level: None,
+                series_format: SeriesFormat::Protobuf,
+            })
+        };
+        let mut flushers = vec![new_flusher(handle.clone())];
+        let mut enhanced = None;
+        if enhanced::enabled(get("DD_ENHANCED_METRICS").as_deref()) {
+            let (service, own) = AggregatorService::new(EMPTY_TAGS, CONTEXTS)?;
+            tokio::spawn(service.run());
+            flushers.push(new_flusher(own.clone()));
+            enhanced = Some(Enhanced::start(own, names, tags));
+        }
 
         let config = DogStatsDConfig {
             host: bind_host(
@@ -80,21 +111,36 @@ impl Metrics {
             DogStatsD::new(&config, handle, tokio_util::sync::CancellationToken::new()).await;
         tokio::spawn(listener.spin());
 
-        let periodic = flusher.clone();
+        let periodic = flushers.clone();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(FLUSH_INTERVAL);
             ticks.tick().await;
             loop {
                 ticks.tick().await;
-                periodic.flush_closed_buckets().await;
+                for f in &periodic {
+                    f.flush_closed_buckets().await;
+                }
             }
         });
-        Ok(Metrics { flusher })
+        Ok(Metrics { flushers, enhanced })
+    }
+
+    /// Sends the agent's shutdown metrics, then every metric.
+    pub async fn shutdown(&self) {
+        if let Some(e) = &self.enhanced {
+            e.shutdown();
+        }
+        self.flush().await;
     }
 
     /// Sends every metric, including the current bucket.
     pub async fn flush(&self) {
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, self.flusher.flush())
+        let all = async {
+            for f in &self.flushers {
+                f.flush().await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, all)
             .await
             .is_err()
         {

@@ -14,6 +14,15 @@ pub enum Workload {
     Local,
 }
 
+/// The agent's own metric names. `start` and `shutdown` list the current name first, then the
+/// legacy one, which carries the DogStatsD tags instead of the enhanced ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricNames {
+    pub start: Vec<String>,
+    pub shutdown: Vec<String>,
+    pub usage: String,
+}
+
 impl Workload {
     /// Detects the workload from a variable lookup. Like Go's `GetCloudServiceType`, the first
     /// match wins and each test is presence only, so an empty value counts.
@@ -40,6 +49,38 @@ impl Workload {
         match self {
             Workload::ContainerApp { name } => Some(name.clone()),
             _ => None,
+        }
+    }
+
+    /// The names of the agent's own metrics: Go's `GetMetricPrefix`, `GetUsageMetricSuffix`
+    /// and each workload's start and shutdown metrics.
+    pub fn metric_names(&self) -> MetricNames {
+        let (prefix, legacy, suffix) = match self {
+            Workload::MicroVm => ("aws.lambda.microvm.", None, "instance"),
+            Workload::CloudRun { .. } => ("gcp.run.container.", Some("gcp.run."), "instance"),
+            Workload::CloudRunJob => ("gcp.run.container.", None, "instance"),
+            Workload::ContainerApp { .. } => (
+                "azure.app_containerapps.",
+                Some("azure.containerapp."),
+                "replica",
+            ),
+            Workload::AppService => ("azure.app_services.", Some("azure.appservice."), "instance"),
+            Workload::Local => ("datadog.serverless_agent.", None, "instance"),
+        };
+        // Jobs send their own task metrics (not built yet); MicroVM sends none.
+        let start_shutdown = !matches!(self, Workload::MicroVm | Workload::CloudRunJob);
+        let both = |metric: &str| {
+            let mut names = Vec::new();
+            if start_shutdown {
+                names.push(format!("{prefix}enhanced.{metric}"));
+                names.extend(legacy.map(|l| format!("{l}enhanced.{metric}")));
+            }
+            names
+        };
+        MetricNames {
+            start: both("cold_start"),
+            shutdown: both("shutdown"),
+            usage: format!("{prefix}enhanced.{suffix}"),
         }
     }
 
@@ -160,6 +201,51 @@ mod tests {
             let w = Workload::detect(lookup(&vars));
             let want = c.expected["fatal"].as_bool().unwrap();
             assert_eq!(w.init_fails(lookup(&vars)), want, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn metric_names() {
+        let aca = Workload::ContainerApp {
+            name: "a".to_string(),
+        };
+        let cases: [(Workload, &[&str], &[&str], &str); 4] = [
+            (
+                aca,
+                &[
+                    "azure.app_containerapps.enhanced.cold_start",
+                    "azure.containerapp.enhanced.cold_start",
+                ],
+                &[
+                    "azure.app_containerapps.enhanced.shutdown",
+                    "azure.containerapp.enhanced.shutdown",
+                ],
+                "azure.app_containerapps.enhanced.replica",
+            ),
+            (
+                Workload::Local,
+                &["datadog.serverless_agent.enhanced.cold_start"],
+                &["datadog.serverless_agent.enhanced.shutdown"],
+                "datadog.serverless_agent.enhanced.instance",
+            ),
+            (
+                Workload::MicroVm,
+                &[],
+                &[],
+                "aws.lambda.microvm.enhanced.instance",
+            ),
+            (
+                Workload::CloudRunJob,
+                &[],
+                &[],
+                "gcp.run.container.enhanced.instance",
+            ),
+        ];
+        for (w, start, shutdown, usage) in cases {
+            let names = w.metric_names();
+            assert_eq!(names.start, start, "{w:?}");
+            assert_eq!(names.shutdown, shutdown, "{w:?}");
+            assert_eq!(names.usage, usage, "{w:?}");
         }
     }
 
