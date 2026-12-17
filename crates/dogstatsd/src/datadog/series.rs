@@ -95,3 +95,92 @@ impl Series {
         self.series.is_empty()
     }
 }
+
+/// Length of an aggregation bucket, in seconds. Counts are sent as rates over it.
+const BUCKET_SECS: i64 = 10;
+
+impl Series {
+    /// Encodes the series as the Go Agent does (see `SeriesFormat::Protobuf`).
+    pub(crate) fn to_protobuf(&self) -> datadog_protos::metrics::MetricPayload {
+        use datadog_protos::metrics::{
+            MetricPayload, MetricPoint, MetricSeries, MetricType, Origin as ProtoOrigin,
+            Resource as ProtoResource,
+        };
+        let mut payload = MetricPayload::new();
+        for m in &self.series {
+            let mut s = MetricSeries::new();
+            s.metric = m.metric.to_string();
+            s.tags = m.tags.clone();
+            let (kind, divisor, interval) = match m.kind {
+                DdMetricKind::Count => (MetricType::RATE, BUCKET_SECS as f64, BUCKET_SECS),
+                DdMetricKind::Gauge => (MetricType::GAUGE, 1.0, 0),
+            };
+            s.type_ = kind.into();
+            s.interval = interval;
+            s.points = m
+                .points
+                .iter()
+                .map(|p| {
+                    let mut point = MetricPoint::new();
+                    point.value = p.value / divisor;
+                    point.timestamp = p.timestamp as i64;
+                    point
+                })
+                .collect();
+            s.resources = m
+                .resources
+                .iter()
+                .map(|r| {
+                    let mut res = ProtoResource::new();
+                    res.type_ = r.kind.clone();
+                    res.name = r.name.clone();
+                    res
+                })
+                .collect();
+            if let Some(o) = m.metadata.as_ref().and_then(|md| md.origin.as_ref()) {
+                let mut origin = ProtoOrigin::new();
+                origin.origin_product = o.origin_product;
+                origin.origin_category = o.origin_sub_product;
+                origin.origin_service = o.origin_product_detail;
+                s.metadata.mut_or_insert_default().origin = protobuf::MessageField::some(origin);
+            }
+            payload.series.push(s);
+        }
+        payload
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_protobuf_sends_counts_as_rates() {
+        // (kind, value) -> (type, value, interval)
+        let cases = [
+            (DdMetricKind::Count, 2.0, 2, 0.2, 10),
+            (DdMetricKind::Gauge, 7.0, 3, 7.0, 0),
+        ];
+        for (kind, value, want_type, want_value, want_interval) in cases {
+            let series = Series {
+                series: vec![Metric {
+                    metric: "m",
+                    points: [Point {
+                        timestamp: 1_700_000_000,
+                        value,
+                    }],
+                    resources: vec![],
+                    kind,
+                    tags: vec!["a:b".to_string()],
+                    metadata: None,
+                }],
+            };
+            let got = &series.to_protobuf().series[0];
+            assert_eq!(got.type_.value(), want_type, "{kind:?}");
+            assert_eq!(got.points[0].value, want_value, "{kind:?}");
+            assert_eq!(got.points[0].timestamp, 1_700_000_000, "{kind:?}");
+            assert_eq!(got.interval, want_interval, "{kind:?}");
+            assert_eq!(got.tags, vec!["a:b".to_string()], "{kind:?}");
+        }
+    }
+}

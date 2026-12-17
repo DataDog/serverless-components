@@ -8,7 +8,7 @@ use dogstatsd::{
     aggregator::{AggregatorHandle, AggregatorService},
     api_key::ApiKeyFactory,
     constants::CONTEXTS,
-    datadog::{DdDdUrl, MetricsIntakeUrlPrefix, MetricsIntakeUrlPrefixOverride},
+    datadog::{DdDdUrl, MetricsIntakeUrlPrefix, MetricsIntakeUrlPrefixOverride, SeriesFormat},
     dogstatsd::{DogStatsD, DogStatsDConfig},
     flusher::{Flusher, FlusherConfig},
 };
@@ -70,8 +70,10 @@ async fn dogstatsd_server_ships_series() {
             .build()
             .expect("failed to build client"),
         retry_strategy: RetryStrategy::Immediate(3),
-        compression_level: CompressionLevel::try_from(6)
-            .expect("failed to create compression level"),
+        compression_level: Some(
+            CompressionLevel::try_from(6).expect("failed to create compression level"),
+        ),
+        series_format: SeriesFormat::Json,
     });
 
     let server_address = "127.0.0.1:18125";
@@ -118,6 +120,8 @@ async fn start_dogstatsd_on_port(
         so_rcvbuf: None,
         buffer_size,
         queue_size: None,
+        histograms_and_sets: false,
+        drop_host_tag: false,
     };
     let dogstatsd_cancel_token = tokio_util::sync::CancellationToken::new();
     let dogstatsd_client = DogStatsD::new(
@@ -164,7 +168,8 @@ async fn test_send_with_retry_immediate_failure() {
             .build()
             .expect("failed to build client"),
         retry_strategy.clone(),
-        6,
+        Some(6),
+        SeriesFormat::Json,
     );
 
     // Create a series using the Aggregator
@@ -221,7 +226,8 @@ async fn test_send_with_retry_linear_backoff_success() {
             .build()
             .expect("failed to build client"),
         retry_strategy.clone(),
-        6,
+        Some(6),
+        SeriesFormat::Json,
     );
 
     // Create a series using the Aggregator
@@ -277,7 +283,8 @@ async fn test_send_with_retry_immediate_failure_after_one_attempt() {
             .build()
             .expect("failed to build client"),
         retry_strategy.clone(),
-        6,
+        Some(6),
+        SeriesFormat::Json,
     );
 
     // Create a series using the Aggregator
@@ -326,6 +333,8 @@ async fn test_spin_exits_on_cancellation_without_traffic() {
             so_rcvbuf: None,
             buffer_size: None,
             queue_size: None,
+            histograms_and_sets: false,
+            drop_host_tag: false,
         },
         handle.clone(),
         cancel_token.clone(),
@@ -373,6 +382,8 @@ async fn test_queue_full_drops_packets_without_blocking() {
             so_rcvbuf: None,
             buffer_size: None,
             queue_size: Some(1),
+            histograms_and_sets: false,
+            drop_host_tag: false,
         },
         handle.clone(),
         cancel_token.clone(),
@@ -520,6 +531,8 @@ async fn test_named_pipe_basic_communication() {
                     so_rcvbuf: None,
                     buffer_size: None,
                     queue_size: None,
+                    histograms_and_sets: false,
+                    drop_host_tag: false,
                 },
                 handle,
                 cancel_token,
@@ -572,6 +585,8 @@ async fn start_dogstatsd_with_pipe(
             so_rcvbuf,
             buffer_size: None,
             queue_size: None,
+            histograms_and_sets: false,
+            drop_host_tag: false,
         },
         handle,
         cancel_token.clone(),
@@ -762,6 +777,8 @@ async fn test_named_pipe_disconnect_reconnect() {
                     so_rcvbuf: None,
                     buffer_size: None,
                     queue_size: None,
+                    histograms_and_sets: false,
+                    drop_host_tag: false,
                 },
                 handle,
                 cancel_token_clone,
@@ -834,6 +851,8 @@ async fn test_named_pipe_cancellation() {
                     so_rcvbuf: None,
                     buffer_size: None,
                     queue_size: None,
+                    histograms_and_sets: false,
+                    drop_host_tag: false,
                 },
                 handle,
                 cancel_token_clone,
@@ -880,6 +899,8 @@ async fn test_buffer_split_message() {
                     so_rcvbuf: None,
                     buffer_size: None,
                     queue_size: None,
+                    histograms_and_sets: false,
+                    drop_host_tag: false,
                 },
                 handle,
                 cancel_token_clone,
