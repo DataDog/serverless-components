@@ -20,7 +20,19 @@ pub struct DdApi {
     metrics_intake_url_prefix: MetricsIntakeUrlPrefix,
     client: Client,
     retry_strategy: RetryStrategy,
-    compression_level: CompressionLevel,
+    compression_level: Option<CompressionLevel>,
+    series_format: SeriesFormat,
+}
+
+/// How series are encoded on `/api/v2/series`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SeriesFormat {
+    /// JSON.
+    #[default]
+    Json,
+    /// The Go Agent's payload: protobuf `MetricPayload`, with counts sent as rates per second
+    /// over the 10 s bucket.
+    Protobuf,
 }
 
 impl DdApi {
@@ -30,7 +42,8 @@ impl DdApi {
         metrics_intake_url_prefix: MetricsIntakeUrlPrefix,
         client: Client,
         retry_strategy: RetryStrategy,
-        compression_level: CompressionLevel,
+        compression_level: Option<CompressionLevel>,
+        series_format: SeriesFormat,
     ) -> Self {
         DdApi {
             api_key,
@@ -38,16 +51,28 @@ impl DdApi {
             client,
             retry_strategy,
             compression_level,
+            series_format,
         }
     }
 
     /// Ship a serialized series to the API, blocking
     pub async fn ship_series(&self, series: &Series) -> Result<Response, ShippingError> {
         let url = format!("{}/api/v2/series", self.metrics_intake_url_prefix);
-        let safe_body = serde_json::to_vec(&series)
-            .map_err(|e| ShippingError::Payload(format!("Failed to serialize series: {e}")))?;
         trace!("Sending body: {:?}", &series);
-        self.ship_data(url, safe_body, "application/json").await
+        match self.series_format {
+            SeriesFormat::Json => {
+                let body = serde_json::to_vec(&series).map_err(|e| {
+                    ShippingError::Payload(format!("Failed to serialize series: {e}"))
+                })?;
+                self.ship_data(url, body, "application/json").await
+            }
+            SeriesFormat::Protobuf => {
+                let body = series.to_protobuf().write_to_bytes().map_err(|e| {
+                    ShippingError::Payload(format!("Failed to serialize series: {e}"))
+                })?;
+                self.ship_data(url, body, "application/x-protobuf").await
+            }
+        }
     }
 
     pub async fn ship_distributions(
@@ -81,20 +106,15 @@ impl DdApi {
         let client = &self.client;
         let start = std::time::Instant::now();
 
-        let result = (|| -> std::io::Result<Vec<u8>> {
-            let mut encoder = Encoder::new(Vec::new(), self.compression_level)?;
-            encoder.write_all(&body)?;
-            encoder.finish()
-        })();
-
         let mut builder = client
             .post(&url)
             .header("DD-API-KEY", &self.api_key)
             .header("Content-Type", content_type);
 
-        builder = match result {
-            Ok(compressed) => builder.header("Content-Encoding", "zstd").body(compressed),
-            Err(err) => {
+        builder = match self.compression_level.map(|level| compress(&body, level)) {
+            None => builder.body(body),
+            Some(Ok(compressed)) => builder.header("Content-Encoding", "zstd").body(compressed),
+            Some(Err(err)) => {
                 debug!("Sending uncompressed data, failed to compress: {err}");
                 builder.body(body)
             }
@@ -154,6 +174,12 @@ impl DdApi {
             }
         }
     }
+}
+
+fn compress(body: &[u8], level: CompressionLevel) -> std::io::Result<Vec<u8>> {
+    let mut encoder = Encoder::new(Vec::new(), level)?;
+    encoder.write_all(body)?;
+    encoder.finish()
 }
 
 #[derive(Debug, Clone)]

@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datadog_agent_trace_sampler::{
-    ErrorSamplerConfig, ErrorsSampler, SampleDecision, SpanView, TraceView,
+    ErrorSamplerConfig, ErrorsSampler, PrioritySampler, SampleDecision, SpanView, TraceView,
+    weight_root,
 };
 use http_body_util::BodyExt;
 use hyper::{StatusCode, http};
-use libdd_common::http_common;
 use libdd_library_config::tracer_metadata::TracerMetadata;
+use libdd_networking::http_common;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc::Sender};
 use tracing::{debug, error, warn};
@@ -26,10 +27,42 @@ use crate::{
     aggregator::MAX_CONTENT_SIZE_BYTES,
     config::{Config, resolve_payload_env},
     http_utils::{self, log_and_create_http_response, log_and_create_traces_success_http_response},
+    receiver::{self, TraceReply, TraceVersion},
+    span_filters,
     stats_concentrator_service::StatsConcentratorHandle,
 };
 
 const TRACER_PAYLOAD_FUNCTION_TAGS_TAG_KEY: &str = "_dd.tags.function";
+const DD_ORIGIN_KEY: &str = "_dd.origin";
+
+/// Go serverless-init's span modifier. When the config has one, it replaces the
+/// `env_type` origin tags on the root span: every span gets `_dd.origin` = `origin` if it has
+/// none, the chunk gets `origin` if it has none, and every span gets `tags` (overwriting the
+/// tracer's values; a `_dd.origin` key in `tags` is ignored).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpanModifier {
+    pub origin: String,
+    pub tags: std::collections::HashMap<String, String>,
+}
+
+impl SpanModifier {
+    pub fn modify(&self, chunk: &mut pb::TraceChunk) {
+        if chunk.origin.is_empty() {
+            chunk.origin = self.origin.clone();
+        }
+        for span in chunk.spans.iter_mut() {
+            if span.meta.get(DD_ORIGIN_KEY).is_none_or(String::is_empty) {
+                span.meta
+                    .insert(DD_ORIGIN_KEY.to_string(), self.origin.clone());
+            }
+            for (k, v) in &self.tags {
+                if k != DD_ORIGIN_KEY {
+                    span.meta.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+}
 
 /// The root-span metric used for error rescue without priority promotion.
 /// A positive value signals error sampling; backend retention also depends on
@@ -121,14 +154,21 @@ impl TraceChunkProcessor for ChunkProcessor {
         // Clone app_name once instead of once per span
         let app_name = self.config.app_name.clone();
 
-        trace_utils::set_serverless_root_span_tags(
-            &mut chunk.spans[root_span_index],
-            app_name.clone(),
-            &self.config.env_type,
-        );
+        match &self.config.span_modifier {
+            Some(modifier) => modifier.modify(chunk),
+            None => trace_utils::set_serverless_root_span_tags(
+                &mut chunk.spans[root_span_index],
+                app_name.clone(),
+                &self.config.env_type,
+            ),
+        }
+        // datadog-init (a span modifier) adds Go serverless-init's tags only.
+        let enrich = self.config.span_modifier.is_none();
         for span in chunk.spans.iter_mut() {
-            trace_utils::enrich_span_with_mini_agent_metadata(span, &self.mini_agent_metadata);
-            trace_utils::enrich_span_with_azure_function_metadata(span);
+            if enrich {
+                trace_utils::enrich_span_with_mini_agent_metadata(span, &self.mini_agent_metadata);
+                trace_utils::enrich_span_with_azure_function_metadata(span);
+            }
             if let EnvironmentType::CloudFunction = &self.config.env_type {
                 trace_utils::enrich_span_with_google_cloud_function_metadata(
                     span,
@@ -173,6 +213,8 @@ pub struct ServerlessTraceProcessor {
     error_rescue_state: Arc<Mutex<ErrorRescueState>>,
     /// False when the configured TPS disables the sampler, so rescue never locks.
     error_rescue_enabled: bool,
+    /// Keeps the `rate_by_service` map tracers get back.
+    priority_sampler: Arc<std::sync::Mutex<PrioritySampler>>,
 }
 
 impl ServerlessTraceProcessor {
@@ -189,6 +231,57 @@ impl ServerlessTraceProcessor {
             enqueue_permits: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_ENQUEUES)),
             error_rescue_enabled: !error_rescue_state.sampler.is_disabled(),
             error_rescue_state: Arc::new(Mutex::new(error_rescue_state)),
+            priority_sampler: Arc::new(std::sync::Mutex::new(PrioritySampler::new(
+                &config.env,
+                config.target_tps,
+                1.0,
+            ))),
+        }
+    }
+
+    /// The reply for a request, from the rates before this request's traces are counted
+    /// (Go answers before the traces are processed).
+    fn reply(&self, version: TraceVersion, headers: &hyper::HeaderMap) -> TraceReply {
+        let tracer_version = headers
+            .get(http_utils::RATES_PAYLOAD_VERSION_HEADER)
+            .and_then(|v| v.to_str().ok());
+        match self.priority_sampler.lock() {
+            Ok(s) => {
+                receiver::trace_reply(version, s.rates_by_service(), s.version(), tracer_version)
+            }
+            Err(_) => receiver::trace_reply(version, &Default::default(), "", tracer_version),
+        }
+    }
+
+    /// Counts each chunk in the priority sampler, as Go's `PrioritySampler.Sample` does.
+    fn count_priorities(&self, payload: &TracerPayloadCollection) {
+        let TracerPayloadCollection::V07(tracer_payloads) = payload else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let Ok(mut sampler) = self.priority_sampler.lock() else {
+            return;
+        };
+        for tp in tracer_payloads {
+            for chunk in &tp.chunks {
+                let Ok(root) = trace_utils::get_root_span_index(&chunk.spans) else {
+                    continue;
+                };
+                let root = &chunk.spans[root];
+                let env = root
+                    .meta
+                    .get("env")
+                    .map(String::as_str)
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| resolve_payload_env(&tp.env, ""));
+                let weight = weight_root(
+                    root.metrics.get("_sample_rate").copied(),
+                    root.metrics.get("_dd1.sr.rapre").copied(),
+                );
+                sampler.count(now, chunk.priority, &root.service, env, weight);
+            }
         }
     }
 
@@ -385,7 +478,9 @@ impl TraceProcessor for ServerlessTraceProcessor {
         mini_agent_metadata: Arc<trace_utils::MiniAgentMetadata>,
     ) -> http::Result<http_common::HttpResponse> {
         debug!("Received traces to process");
+        let version = TraceVersion::from_path(req.uri().path()).unwrap_or(TraceVersion::V04);
         let (parts, body) = req.into_parts();
+        let reply = self.reply(version, &parts.headers);
 
         if let Some(response) = http_utils::verify_request_content_length(
             &parts.headers,
@@ -414,6 +509,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 return log_and_create_traces_success_http_response(
                     "Dropped traces due to enqueue capacity",
                     StatusCode::OK,
+                    &reply,
                 );
             }
         };
@@ -422,7 +518,11 @@ impl TraceProcessor for ServerlessTraceProcessor {
 
         // deserialize traces from the request body, convert to protobuf structs (see trace-protobuf
         // crate)
-        let (body_size, traces) = match trace_utils::get_traces_from_request_body(body).await {
+        let receiver::Decoded {
+            body_size,
+            mut traces,
+            mut chunk_fields,
+        } = match receiver::decode(version, body).await {
             Ok(res) => res,
             Err(err) => {
                 return log_and_create_http_response(
@@ -440,6 +540,10 @@ impl TraceProcessor for ServerlessTraceProcessor {
             );
         }
 
+        if config.discard_internal_spans {
+            span_filters::discard_internal_spans(&mut traces, &mut chunk_fields);
+        }
+
         let mut payload = match trace_utils::collect_pb_trace_chunks(
             traces,
             &tracer_header_tags,
@@ -454,9 +558,23 @@ impl TraceProcessor for ServerlessTraceProcessor {
                 return log_and_create_traces_success_http_response(
                     &format!("Error processing trace chunks: {err}"),
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    &reply,
                 );
             }
         };
+
+        if let (Some(fields), TracerPayloadCollection::V07(tracer_payloads)) =
+            (chunk_fields, &mut payload)
+            && let [tp] = tracer_payloads.as_mut_slice()
+        {
+            receiver::apply_chunk_fields(&mut tp.chunks, fields);
+        }
+        if let TracerPayloadCollection::V07(tracer_payloads) = &mut payload {
+            for tp in tracer_payloads.iter_mut() {
+                config.ignore_resources.retain_allowed(&mut tp.chunks);
+            }
+        }
+        self.count_priorities(&payload);
 
         // Add function_tags to payload if we can
         if let Some(function_tags) = config.tags.function_tags()
@@ -484,6 +602,15 @@ impl TraceProcessor for ServerlessTraceProcessor {
         // rescue stamping, and before payload splitting so the inserted metric is
         // included in the recomputed outbound size.
         self.apply_error_rescue(&mut payload, &config).await;
+
+        if let TracerPayloadCollection::V07(tracer_payloads) = &mut payload {
+            if config.drop_unsampled {
+                for tp in tracer_payloads.iter_mut() {
+                    tp.chunks.retain(|c| !span_filters::sampled_out(c));
+                }
+            }
+            tracer_payloads.retain(|tp| !tp.chunks.is_empty());
+        }
 
         let pieces: Vec<(TracerPayloadCollection, usize)> = match payload {
             TracerPayloadCollection::V07(payloads) => {
@@ -543,6 +670,7 @@ impl TraceProcessor for ServerlessTraceProcessor {
         log_and_create_traces_success_http_response(
             "Successfully buffered traces to be flushed.",
             StatusCode::OK,
+            &reply,
         )
     }
 }
@@ -564,7 +692,7 @@ mod tests {
         },
     };
     use datadog_agent_trace_sampler::{ErrorSamplerConfig, ErrorSamplerMode};
-    use libdd_common::{Endpoint, http_common};
+    use libdd_networking::http_common;
     use libdd_trace_protobuf::pb;
     use libdd_trace_utils::test_utils::{create_test_gcp_json_span, create_test_gcp_span};
     use libdd_trace_utils::trace_utils::{MiniAgentMetadata, SendData};
@@ -572,6 +700,7 @@ mod tests {
     use libdd_trace_utils::{
         test_utils::create_test_json_span, trace_utils, tracer_payload::TracerPayloadCollection,
     };
+    use libdd_types::Endpoint;
 
     fn get_current_timestamp_nanos() -> i64 {
         UNIX_EPOCH.elapsed().unwrap().as_nanos() as i64
@@ -588,23 +717,18 @@ mod tests {
             proxy_request_retry_backoff_base_ms: 100,
             verify_env_timeout_ms: 100,
             enqueue_permit_timeout_secs: 2,
-            trace_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/traces"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            trace_stats_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/stats"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            dsm_intake: Endpoint {
-                url: hyper::Uri::from_static(
-                    "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
-                ),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            trace_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/traces",
+            ))
+            .with_api_key("dummy_api_key"),
+            trace_stats_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/stats",
+            ))
+            .with_api_key("dummy_api_key"),
+            dsm_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
+            ))
+            .with_api_key("dummy_api_key"),
             dd_site: "datadoghq.com".to_string(),
             dd_apm_receiver_port: 8126,
             #[cfg(any(all(windows, feature = "windows-pipes"), test))]
@@ -616,17 +740,25 @@ mod tests {
             os: "linux".to_string(),
             obfuscation_config: ObfuscationConfig::new_from_env().unwrap(),
             proxy_url: None,
-            profiling_intake: Endpoint {
-                url: hyper::Uri::from_static("https://proxy.agent.notdog.com/proxy"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            profiling_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://proxy.agent.notdog.com/proxy",
+            ))
+            .with_api_key("dummy_api_key"),
             tags: Tags::from_env_string("env:test,service:my-service"),
             env: "test-env".to_string(),
             peer_tags: peer_tag_keys().unwrap(),
             experimental_features_enabled: false,
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
+            span_modifier: None,
+            target_tps: crate::config::DEFAULT_TARGET_TPS,
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
+            forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: Default::default(),
             agent_stats_computation_enabled: false,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
@@ -1729,6 +1861,51 @@ mod tests {
                 ),
                 rescued.then_some(1.0)
             );
+        }
+    }
+
+    #[test]
+    fn test_span_modifier() {
+        let modifier = trace_processor::SpanModifier {
+            origin: "containerapp".to_string(),
+            tags: HashMap::from([
+                ("env".to_string(), "prod".to_string()),
+                ("_dd.origin".to_string(), "ignored".to_string()),
+            ]),
+        };
+        // (chunk origin, span meta) -> (chunk origin, span meta)
+        type Meta<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Meta, &str, Meta); 3] = [
+            (
+                "",
+                &[],
+                "containerapp",
+                &[("_dd.origin", "containerapp"), ("env", "prod")],
+            ),
+            (
+                "rum",
+                &[("_dd.origin", "rum"), ("env", "dev"), ("keep", "1")],
+                "rum",
+                &[("_dd.origin", "rum"), ("env", "prod"), ("keep", "1")],
+            ),
+            (
+                "",
+                &[("_dd.origin", "")],
+                "containerapp",
+                &[("_dd.origin", "containerapp"), ("env", "prod")],
+            ),
+        ];
+        let to_map = |kv: &[(&str, &str)]| -> HashMap<String, String> {
+            kv.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        for (origin, meta, want_origin, want_meta) in cases {
+            let mut chunk = make_chunk(vec![make_span(to_map(meta))]);
+            chunk.origin = origin.to_string();
+            modifier.modify(&mut chunk);
+            assert_eq!(chunk.origin, want_origin, "{meta:?}");
+            assert_eq!(chunk.spans[0].meta, to_map(want_meta), "{meta:?}");
         }
     }
 }

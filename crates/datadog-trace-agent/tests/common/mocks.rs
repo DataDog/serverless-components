@@ -7,7 +7,7 @@ use datadog_trace_agent::{
     config::Config, env_verifier::EnvVerifier, stats_flusher::StatsFlusher,
     stats_processor::StatsProcessor, trace_flusher::TraceFlusher, trace_processor::TraceProcessor,
 };
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::trace_utils::{self, MiniAgentMetadata, SendData};
 use std::sync::Arc;

@@ -6,7 +6,7 @@ mod common;
 use common::helpers::{
     create_client_span_with_peer_tag_payload, create_pubsub_spans_payload,
     create_test_client_stats_payload, create_test_trace_payload,
-    create_trace_with_span_kind_children_payload, send_tcp_request,
+    create_trace_with_span_kind_children_payload, idx_chunks, send_tcp_request,
 };
 use common::mocks::{MockEnvVerifier, MockStatsFlusher, MockStatsProcessor, MockTraceFlusher};
 use datadog_mock_intake::{
@@ -60,26 +60,14 @@ pub fn configure_mock_endpoints(config: &mut Config, mock_server_url: &str) {
     let dsm_url = format!("{}/api/v0.1/pipeline_stats", mock_server_url);
     let profiling_url = format!("{}/api/v2/profile", mock_server_url);
 
-    config.trace_intake = libdd_common::Endpoint {
-        url: trace_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.trace_stats_intake = libdd_common::Endpoint {
-        url: stats_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.dsm_intake = libdd_common::Endpoint {
-        url: dsm_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.profiling_intake = libdd_common::Endpoint {
-        url: profiling_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
+    config.trace_intake =
+        libdd_types::Endpoint::from_url(trace_url.parse().unwrap()).with_api_key("test-api-key");
+    config.trace_stats_intake =
+        libdd_types::Endpoint::from_url(stats_url.parse().unwrap()).with_api_key("test-api-key");
+    config.dsm_intake =
+        libdd_types::Endpoint::from_url(dsm_url.parse().unwrap()).with_api_key("test-api-key");
+    config.profiling_intake = libdd_types::Endpoint::from_url(profiling_url.parse().unwrap())
+        .with_api_key("test-api-key");
     config.trace_flush_interval_secs = 1;
     config.stats_flush_interval_secs = 1;
 }
@@ -335,17 +323,18 @@ async fn test_mini_agent_tcp_handles_requests() {
         serde_json::from_slice(&body).expect("Failed to parse /info response as JSON");
 
     // Check endpoints array
-    assert_eq!(
-        json["endpoints"],
-        serde_json::json!([
-            "/v0.4/traces",
-            "/v0.6/stats",
-            "/info",
-            "/v0.1/pipeline_stats",
-            "/profiling/v1/input"
-        ]),
-        "Expected endpoints array"
-    );
+    // Go 1.13.0's 23 endpoints.
+    let endpoints = json["endpoints"].as_array().expect("endpoints array");
+    assert_eq!(endpoints.len(), 23, "{endpoints:?}");
+    for e in [
+        "/v0.3/traces",
+        "/v0.4/traces",
+        "/v0.5/traces",
+        "/v0.7/traces",
+        "/v1.0/traces",
+    ] {
+        assert!(endpoints.contains(&serde_json::json!(e)), "{e} missing");
+    }
 
     // Check client_drop_p0s flag
     assert_eq!(
@@ -449,17 +438,18 @@ async fn test_mini_agent_named_pipe_handles_requests() {
         serde_json::from_slice(&body).expect("Failed to parse /info response as JSON");
 
     // Check endpoints array
-    assert_eq!(
-        json["endpoints"],
-        serde_json::json!([
-            "/v0.4/traces",
-            "/v0.6/stats",
-            "/info",
-            "/v0.1/pipeline_stats",
-            "/profiling/v1/input"
-        ]),
-        "Expected endpoints array"
-    );
+    // Go 1.13.0's 23 endpoints.
+    let endpoints = json["endpoints"].as_array().expect("endpoints array");
+    assert_eq!(endpoints.len(), 23, "{endpoints:?}");
+    for e in [
+        "/v0.3/traces",
+        "/v0.4/traces",
+        "/v0.5/traces",
+        "/v0.7/traces",
+        "/v1.0/traces",
+    ] {
+        assert!(endpoints.contains(&serde_json::json!(e)), "{e} missing");
+    }
 
     // Check client_drop_p0s flag
     assert_eq!(
@@ -1320,10 +1310,8 @@ async fn test_mini_agent_dual_transport_with_real_flushers() {
     // decoded trace payloads.
     let has_service = |service: &str| {
         mock_intake.trace_payloads().iter().any(|payload| {
-            payload
-                .tracer_payloads
+            idx_chunks(payload)
                 .iter()
-                .flat_map(|tp| tp.chunks.iter())
                 .flat_map(|chunk| chunk.spans.iter())
                 .any(|span| span.service == service)
         })
@@ -1481,16 +1469,14 @@ async fn verify_error_rescue_outbound_payload_and_stats(feature: bool) {
     );
     let mut chunks_by_root_name: HashMap<String, TraceChunk> = HashMap::new();
     for agent_payload in trace_payloads {
-        for tracer_payload in agent_payload.tracer_payloads {
-            for chunk in tracer_payload.chunks {
-                let root_name = chunk
-                    .spans
-                    .iter()
-                    .find(|s| s.parent_id == 0)
-                    .map(|s| s.name.clone())
-                    .expect("chunk has a root span");
-                chunks_by_root_name.insert(root_name, chunk);
-            }
+        for chunk in idx_chunks(&agent_payload) {
+            let root_name = chunk
+                .spans
+                .iter()
+                .find(|s| s.parent_id == 0)
+                .map(|s| s.name.clone())
+                .expect("chunk has a root span");
+            chunks_by_root_name.insert(root_name, chunk);
         }
     }
 

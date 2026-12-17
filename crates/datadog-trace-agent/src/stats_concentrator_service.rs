@@ -9,7 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{Config, resolve_payload_env};
 use libdd_library_config::tracer_metadata::TracerMetadata;
 use libdd_trace_protobuf::pb::{ClientStatsPayload, TraceChunk};
-use libdd_trace_stats::span_concentrator::{CardinalityLimitConfig, SpanConcentrator};
+use libdd_trace_stats::span_concentrator::{
+    CardinalityLimitConfig, ChunkSpanView, SpanConcentrator,
+};
+use libdd_trace_utils::span::RootSpanChunk;
 use libdd_trace_utils::trace_utils;
 use std::time::{Duration, SystemTime};
 use tracing::error;
@@ -178,8 +181,12 @@ impl StatsConcentratorService {
                             )
                         });
 
+                    let root_chunk = RootSpanChunk::new(&chunk.spans);
                     for span in &chunk.spans {
-                        concentrator.add_span(span);
+                        concentrator.add_span(&ChunkSpanView {
+                            span,
+                            chunk: &root_chunk,
+                        });
                     }
                 }
                 ConcentratorCommand::Flush(force_flush, response_tx) => {

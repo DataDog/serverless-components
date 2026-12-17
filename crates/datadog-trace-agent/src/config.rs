@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::peer_tags::peer_tag_keys;
-use libdd_common::Endpoint;
+use libdd_trace_normalization::normalize_utils::normalize_tag_value;
+use libdd_types::Endpoint;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
@@ -57,6 +58,13 @@ fn error_rare_sample_tracer_drop_enabled(raw: &str) -> bool {
 /// when nonempty, otherwise the agent's configured env. Shared by stats
 /// flushing and error-rescue sampling so the fallback rule can't drift
 /// between the two.
+/// Go's `DefaultEnv`: `DD_ENV` normalized as a tag value, `none` when unset or empty.
+fn default_env(raw: Option<&str>) -> String {
+    let mut env = raw.filter(|e| !e.is_empty()).unwrap_or("none").to_string();
+    normalize_tag_value(&mut env);
+    env
+}
+
 pub(crate) fn resolve_payload_env<'a>(payload_env: &'a str, config_env: &'a str) -> &'a str {
     if payload_env.is_empty() {
         config_env
@@ -66,6 +74,7 @@ pub(crate) fn resolve_payload_env<'a>(payload_env: &'a str, config_env: &'a str)
 }
 
 const DEFAULT_DOGSTATSD_PORT: u16 = 8125;
+pub const DEFAULT_TARGET_TPS: f64 = 10.0;
 const DSM_PIPELINE_STATS_ROUTE: &str = "/api/v0.1/pipeline_stats";
 
 #[derive(Debug)]
@@ -94,6 +103,14 @@ impl Tags {
                 tags.insert(parts[0].to_string(), parts[1].to_string());
             }
         }
+        Self {
+            tags,
+            function_tags_string: OnceLock::new(),
+        }
+    }
+
+    /// Tags built by the caller (datadog-init builds Go's function tags).
+    pub fn from_map(tags: HashMap<String, String>) -> Self {
         Self {
             tags,
             function_tags_string: OnceLock::new(),
@@ -182,6 +199,28 @@ pub struct Config {
     pub error_sampler: ErrorSamplerConfig,
     /// Opt-in eligibility for tracer-dropped errors, independent of sampler enablement.
     pub error_rare_sample_tracer_drop: bool,
+    /// Set by datadog-init; `None` keeps the `env_type` origin tags.
+    pub span_modifier: Option<crate::trace_processor::SpanModifier>,
+    /// The priority sampler's target traces per second, from `DD_APM_TARGET_TPS` (10).
+    pub target_tps: f64,
+    /// Agent version reported by /info, set by datadog-init; `None` omits it.
+    pub info_version: Option<String>,
+    /// Overrides /info's `client_drop_p0s`, which otherwise is true only when the agent
+    /// does not compute stats.
+    pub client_drop_p0s: Option<bool>,
+    /// Set by datadog-init: profiles are reverse-proxied as in the Go agent, with these tags
+    /// after Go's host, default_env and agent_version tags. `None` buffers them through the
+    /// `ProxyFlusher`.
+    pub profiling_extra_tags: Option<Vec<(String, String)>>,
+    /// Go agent behavior, set by datadog-init: tracer stats from /v0.6/stats are forwarded
+    /// even when the agent computes stats itself.
+    pub forward_client_stats: bool,
+    /// Set by datadog-init: Go serverless's agent-internal span filter.
+    pub discard_internal_spans: bool,
+    /// Set by datadog-init: chunks the samplers did not keep are not sent.
+    pub drop_unsampled: bool,
+    /// From `DD_APM_IGNORE_RESOURCES`.
+    pub ignore_resources: crate::span_filters::IgnoreResources,
 }
 
 impl Config {
@@ -276,10 +315,9 @@ impl Config {
 
         // TODO: Create helper functions for this in libdatadog
         let mut profiling_intake_url = format!("https://intake.profile.{}/api/v2/profile", dd_site);
-        // DD_APM_PROFILING_DD_URL env var will primarily be used for integration tests
-        // overrides the prefix of the profiling intake url
-        if let Ok(endpoint_prefix) = env::var("DD_APM_PROFILING_DD_URL") {
-            profiling_intake_url = format!("{endpoint_prefix}/api/v2/profile");
+        // DD_APM_PROFILING_DD_URL is the whole profiling intake URL, as in the Go agent.
+        if let Ok(url) = env::var("DD_APM_PROFILING_DD_URL") {
+            profiling_intake_url = url;
         };
 
         let obfuscation_config =
@@ -304,7 +342,7 @@ impl Config {
             app_name,
             env_type,
             os: env::consts::OS.to_string(),
-            max_request_content_length: 10 * 1024 * 1024, // 10MB in Bytes
+            max_request_content_length: 25 * 1024 * 1024, // Go's default max payload size
             trace_flush_interval_secs: 3,
             stats_flush_interval_secs: 3,
             proxy_request_timeout_secs: 30,
@@ -319,32 +357,24 @@ impl Config {
             #[cfg(any(all(windows, feature = "windows-pipes"), test))]
             dd_dogstatsd_windows_pipe_name,
             dd_site,
-            trace_intake: Endpoint {
-                url: hyper::Uri::from_str(&trace_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            trace_stats_intake: Endpoint {
-                url: hyper::Uri::from_str(&trace_stats_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            dsm_intake: Endpoint {
-                url: hyper::Uri::from_str(&dsm_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            profiling_intake: Endpoint {
-                url: hyper::Uri::from_str(&profiling_intake_url).unwrap(),
-                api_key: Some(api_key),
-                ..Default::default()
-            },
+            trace_intake: Endpoint::from_url(hyper::Uri::from_str(&trace_intake_url).unwrap())
+                .with_api_key(api_key.clone()),
+            trace_stats_intake: Endpoint::from_url(
+                hyper::Uri::from_str(&trace_stats_intake_url).unwrap(),
+            )
+            .with_api_key(api_key.clone()),
+            dsm_intake: Endpoint::from_url(hyper::Uri::from_str(&dsm_intake_url).unwrap())
+                .with_api_key(api_key.clone()),
+            profiling_intake: Endpoint::from_url(
+                hyper::Uri::from_str(&profiling_intake_url).unwrap(),
+            )
+            .with_api_key(api_key),
             obfuscation_config,
             proxy_url: env::var("DD_PROXY_HTTPS")
                 .or_else(|_| env::var("HTTPS_PROXY"))
                 .ok(),
             tags,
-            env: env::var("DD_ENV").unwrap_or_else(|_| "none".to_string()),
+            env: default_env(env::var("DD_ENV").ok().as_deref()),
             peer_tags: peer_tag_keys()?,
             experimental_features_enabled,
             additional_metric_tags: if experimental_features_enabled {
@@ -375,6 +405,20 @@ impl Config {
             error_sampler: parse_error_sampler_config(env::var("DD_APM_ERROR_TPS").ok().as_deref()),
             error_rare_sample_tracer_drop: env::var("DD_APM_FEATURES")
                 .is_ok_and(|raw| error_rare_sample_tracer_drop_enabled(&raw)),
+            span_modifier: None,
+            target_tps: env::var("DD_APM_TARGET_TPS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(DEFAULT_TARGET_TPS),
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
+            forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: crate::span_filters::IgnoreResources::from_env_value(
+                &env::var("DD_APM_IGNORE_RESOURCES").unwrap_or_default(),
+            ),
         })
     }
 }
@@ -422,7 +466,7 @@ mod tests {
                     trace_utils::EnvironmentType::AzureSpringApp
                 );
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "http://fakeintake:80/api/v0.2/traces"
                 );
             },
@@ -456,15 +500,15 @@ mod tests {
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.2/traces"
                 );
                 assert_eq!(
-                    config.trace_stats_intake.url,
+                    config.trace_stats_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.2/stats"
                 );
                 assert_eq!(
-                    config.dsm_intake.url,
+                    config.dsm_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.1/pipeline_stats"
                 );
             },
@@ -494,7 +538,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.trace_intake.url, expected_url);
+                assert_eq!(config.trace_intake.url(), expected_url);
             },
         );
     }
@@ -522,7 +566,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.trace_stats_intake.url, expected_url);
+                assert_eq!(config.trace_stats_intake.url(), expected_url);
             },
         );
     }
@@ -542,15 +586,15 @@ mod tests {
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "http://127.0.0.1:3333/api/v0.2/traces"
                 );
                 assert_eq!(
-                    config.trace_stats_intake.url,
+                    config.trace_stats_intake.url(),
                     "http://127.0.0.1:3333/api/v0.2/stats"
                 );
                 assert_eq!(
-                    config.dsm_intake.url,
+                    config.dsm_intake.url(),
                     "http://127.0.0.1:3333/api/v0.1/pipeline_stats"
                 );
             },
@@ -580,7 +624,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.dsm_intake.url, expected_url);
+                assert_eq!(config.dsm_intake.url(), expected_url);
             },
         );
     }
@@ -1146,9 +1190,30 @@ pub mod test_helpers {
             experimental_features_enabled: false,
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
+            span_modifier: None,
+            target_tps: DEFAULT_TARGET_TPS,
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
+            forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: Default::default(),
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
+        }
+    }
+
+    #[test]
+    fn test_default_env() {
+        for (raw, want) in [
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("Parity-Env"), "parity-env"),
+            (Some("my env!"), "my_env"),
+        ] {
+            assert_eq!(super::default_env(raw), want, "{raw:?}");
         }
     }
 }

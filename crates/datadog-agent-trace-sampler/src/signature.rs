@@ -69,6 +69,15 @@ fn compute_span_hash(span: &SpanView, env: &str, with_resource: bool) -> u32 {
     h.sum32()
 }
 
+/// Go's `ServiceSignature.Hash`: FNV-1a of `name,env`.
+pub(crate) fn service_signature_hash(name: &str, env: &str) -> Signature {
+    let mut h = Fnv1a32::new();
+    h.write(name.as_bytes());
+    h.write_char(b',');
+    h.write(env.as_bytes());
+    Signature::from(h.sum32())
+}
+
 /// Generates the signature of a trace given its root span.
 ///
 /// The signature is based on the hash of `(env, service, name, resource, error)`

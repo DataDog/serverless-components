@@ -29,6 +29,16 @@ impl MetricValue {
                     distribution.merge(value);
                 }
             }
+            MetricValue::Histogram(samples) => {
+                if let MetricValue::Histogram(more) = metric.value {
+                    samples.extend(more);
+                }
+            }
+            MetricValue::Set(values) => {
+                if let MetricValue::Set(more) = metric.value {
+                    values.extend(more);
+                }
+            }
         }
     }
 
@@ -36,7 +46,7 @@ impl MetricValue {
         match self {
             MetricValue::Count(count) => Some(*count),
             MetricValue::Gauge(gauge) => Some(*gauge),
-            MetricValue::Distribution(_) => None,
+            MetricValue::Distribution(_) | MetricValue::Histogram(_) | MetricValue::Set(_) => None,
         }
     }
 
@@ -134,17 +144,25 @@ impl Aggregator {
 
     #[must_use]
     pub fn consume_distributions(&mut self) -> Vec<SketchPayload> {
+        self.consume_distributions_where(|_| true)
+    }
+
+    /// Consumes the distributions of buckets that start before `bucket`.
+    #[must_use]
+    pub fn consume_distributions_before(&mut self, bucket: i64) -> Vec<SketchPayload> {
+        self.consume_distributions_where(|m| m.timestamp < bucket)
+    }
+
+    fn consume_distributions_where(
+        &mut self,
+        take: impl Fn(&Metric) -> bool,
+    ) -> Vec<SketchPayload> {
         let mut batched_payloads = Vec::new();
         let mut sketch_payload = SketchPayload::new();
         let mut this_batch_size = 0u64;
         for sketch in self
             .map
-            .extract_if(|entry| {
-                if let MetricValue::Distribution(_) = entry.value {
-                    return true;
-                }
-                false
-            })
+            .extract_if(|entry| matches!(entry.value, MetricValue::Distribution(_)) && take(entry))
             .filter_map(|entry| build_sketch(&entry, self.tags.clone()))
         {
             let next_chunk_size = sketch.compute_size();
@@ -180,9 +198,9 @@ impl Aggregator {
 
         self.map
             .iter()
-            .filter_map(|entry| match entry.value {
-                MetricValue::Distribution(_) => None,
-                _ => build_metric(entry, self.tags.clone()),
+            .flat_map(|entry| match entry.value {
+                MetricValue::Distribution(_) => Vec::new(),
+                _ => build_metrics(entry, self.tags.clone()),
             })
             .for_each(|metric| series_payload.series.push(metric));
         series_payload
@@ -190,6 +208,16 @@ impl Aggregator {
 
     #[must_use]
     pub fn consume_metrics(&mut self) -> Vec<Series> {
+        self.consume_metrics_where(|_| true)
+    }
+
+    /// Consumes the series of buckets that start before `bucket`.
+    #[must_use]
+    pub fn consume_metrics_before(&mut self, bucket: i64) -> Vec<Series> {
+        self.consume_metrics_where(|m| m.timestamp < bucket)
+    }
+
+    fn consume_metrics_where(&mut self, take: impl Fn(&Metric) -> bool) -> Vec<Series> {
         let mut batched_payloads = Vec::new();
         let mut series_payload = Series {
             series: Vec::with_capacity(1_024),
@@ -197,13 +225,8 @@ impl Aggregator {
         let mut this_batch_size = 0u64;
         for metric in self
             .map
-            .extract_if(|entry| {
-                if let MetricValue::Distribution(_) = entry.value {
-                    return false;
-                }
-                true
-            })
-            .filter_map(|entry| build_metric(&entry, self.tags.clone()))
+            .extract_if(|entry| !matches!(entry.value, MetricValue::Distribution(_)) && take(entry))
+            .flat_map(|entry| build_metrics(&entry, self.tags.clone()))
         {
             // TODO serialization is made twice for each point. If we return a Vec<u8> we can avoid
             // that
@@ -280,45 +303,87 @@ fn build_sketch(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<Sketch> 
     Some(sketch)
 }
 
-fn build_metric(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<MetricToShip> {
-    let resources;
-    if let Some(tags) = entry.tags.clone() {
-        resources = tags.to_resources();
-    } else {
-        resources = Vec::new();
-    }
-    let kind = match entry.value {
-        MetricValue::Count(_) => datadog::DdMetricKind::Count,
-        MetricValue::Gauge(_) => datadog::DdMetricKind::Gauge,
-        MetricValue::Distribution(_) => unreachable!(),
-    };
-    let point = datadog::Point {
-        value: entry.value.get_value()?,
-        // TODO(astuyve) allow user to specify timestamp
-        timestamp: entry.timestamp as u64,
-    };
-
+/// Builds the series of one aggregated entry: one for a count or gauge, one per aggregate for a
+/// histogram.
+fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToShip> {
+    let resources = entry
+        .tags
+        .as_ref()
+        .map(SortedTags::to_resources)
+        .unwrap_or_default();
     if let Some(tags) = entry.tags.clone() {
         base_tag_vec.extend(&tags);
     }
-
     let origin = entry.find_origin(base_tag_vec.clone());
-    let metadata = origin.map(|o| MetadataToShip {
-        origin: Some(OriginToShip {
-            origin_product: o.origin_product,
-            origin_sub_product: o.origin_category,
-            origin_product_detail: o.origin_service,
-        }),
-    });
+    let tags = base_tag_vec.to_strings();
 
-    Some(MetricToShip {
-        metric: entry.name.as_str(),
-        resources,
-        kind,
-        points: [point; 1],
-        tags: base_tag_vec.to_strings(),
-        metadata,
-    })
+    let points = match &entry.value {
+        MetricValue::Count(v) => vec![("", datadog::DdMetricKind::Count, *v)],
+        MetricValue::Gauge(v) => vec![("", datadog::DdMetricKind::Gauge, *v)],
+        #[allow(clippy::cast_precision_loss)]
+        MetricValue::Set(values) => vec![("", datadog::DdMetricKind::Gauge, values.len() as f64)],
+        MetricValue::Histogram(samples) => histogram_aggregates(samples),
+        MetricValue::Distribution(_) => Vec::new(),
+    };
+    points
+        .into_iter()
+        .map(|(suffix, kind, value)| {
+            let metric: &'static str = if suffix.is_empty() {
+                entry.name.as_str()
+            } else {
+                Ustr::from(&format!("{}{suffix}", entry.name)).as_str()
+            };
+            MetricToShip {
+                metric,
+                resources: resources.clone(),
+                kind,
+                points: [datadog::Point {
+                    value,
+                    timestamp: entry.timestamp as u64,
+                }],
+                tags: tags.clone(),
+                metadata: origin.as_ref().map(|o| MetadataToShip {
+                    origin: Some(OriginToShip {
+                        origin_product: o.origin_product,
+                        origin_sub_product: o.origin_category,
+                        origin_product_detail: o.origin_service,
+                    }),
+                }),
+            }
+        })
+        .collect()
+}
+
+/// The Go Agent's default histogram aggregates (`max`, `median`, `avg`, `count`) and
+/// percentile (`95percentile`), computed as its `Histogram.flush` does: weighted, over sorted
+/// samples. `count` is the sum of the weights.
+fn histogram_aggregates(samples: &[(f64, f64)]) -> Vec<(&'static str, datadog::DdMetricKind, f64)> {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let Some(&(max, _)) = sorted.last() else {
+        return Vec::new();
+    };
+    let count: f64 = sorted.iter().map(|(_, w)| w).sum();
+    let sum: f64 = sorted.iter().map(|(v, w)| v * w).sum();
+    // The first sample whose running weight passes `target`.
+    let rank = |target: f64| {
+        let mut weight = 0.0;
+        sorted
+            .iter()
+            .find(|(_, w)| {
+                weight += w;
+                weight > target
+            })
+            .map_or(max, |(v, _)| *v)
+    };
+    use datadog::DdMetricKind::{Count, Gauge};
+    vec![
+        (".max", Gauge, max),
+        (".median", Gauge, rank((count - 1.0) / 2.0)),
+        (".avg", Gauge, sum / count),
+        (".count", Count, count),
+        (".95percentile", Gauge, rank((95.0 * count - 1.0) / 100.0)),
+    ]
 }
 
 #[cfg(test)]
@@ -375,6 +440,81 @@ pub mod tests {
         } else {
             panic!("{}", format!("{metric_id} not found"));
         }
+    }
+
+    #[test]
+    fn consume_before_keeps_later_buckets() {
+        // (packet, taken by consume_*_before(1_700_000_010))
+        let cases = [
+            ("c:1|c|T1700000005", true),
+            ("c:1|c|T1700000015", false),
+            ("d:1|d|T1700000009", true),
+            ("d:1|d|T1700000010", false),
+        ];
+        for (packet, want) in cases {
+            let mut aggregator = Aggregator::new(EMPTY_TAGS, 10).unwrap();
+            aggregator.insert(parse(packet).unwrap()).unwrap();
+            let series = aggregator.consume_metrics_before(1_700_000_010);
+            let sketches = aggregator.consume_distributions_before(1_700_000_010);
+            assert_eq!(!series.is_empty() || !sketches.is_empty(), want, "{packet}");
+            let left =
+                aggregator.consume_metrics().len() + aggregator.consume_distributions().len();
+            assert_eq!(left, usize::from(!want), "{packet}");
+        }
+    }
+
+    #[test]
+    fn histogram_aggregates_match_go() {
+        // samples -> (max, median, avg, count, 95percentile)
+        type Case<'a> = (&'a [(f64, f64)], [f64; 5]);
+        let cases: [Case; 4] = [
+            (&[(5.0, 1.0)], [5.0, 5.0, 5.0, 1.0, 5.0]),
+            (
+                &[(3.0, 1.0), (1.0, 1.0), (4.0, 1.0), (2.0, 1.0)],
+                [4.0, 2.0, 2.5, 4.0, 4.0],
+            ),
+            (&[(5.0, 2.0)], [5.0, 5.0, 5.0, 2.0, 5.0]),
+            (&[(1.0, 1.0), (9.0, 3.0)], [9.0, 9.0, 7.0, 4.0, 9.0]),
+        ];
+        for (samples, want) in cases {
+            let got: Vec<(&str, f64)> = super::histogram_aggregates(samples)
+                .into_iter()
+                .map(|(name, _, v)| (name, v))
+                .collect();
+            let names = [".max", ".median", ".avg", ".count", ".95percentile"];
+            let want: Vec<(&str, f64)> = names.into_iter().zip(want).collect();
+            assert_eq!(got, want, "{samples:?}");
+        }
+    }
+
+    #[test]
+    fn histograms_and_sets_flush_as_go_series() {
+        let mut aggregator = Aggregator::new(EMPTY_TAGS, 10).unwrap();
+        for packet in [
+            "h:5|h|T1700000000",
+            "s:a|s|T1700000000",
+            "s:b|s|T1700000000",
+            "s:a|s|T1700000000",
+        ] {
+            let metric = metric::parse_with_histograms_and_sets(packet).unwrap();
+            aggregator.insert(metric).unwrap();
+        }
+        let mut got: Vec<(String, f64)> = aggregator.consume_metrics()[0]
+            .series
+            .iter()
+            .map(|m| (m.metric.to_string(), m.points[0].value))
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let want = [
+            ("h.95percentile", 5.0),
+            ("h.avg", 5.0),
+            ("h.count", 1.0),
+            ("h.max", 5.0),
+            ("h.median", 5.0),
+            ("s", 2.0),
+        ];
+        let want: Vec<(String, f64)> = want.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+        assert_eq!(got, want);
     }
 
     #[test]

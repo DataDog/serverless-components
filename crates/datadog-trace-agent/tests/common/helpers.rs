@@ -5,7 +5,7 @@
 
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::test_utils::create_test_json_span;
 use serde_json::json;
@@ -172,4 +172,59 @@ pub async fn send_named_pipe_request(
     };
 
     Ok(response)
+}
+
+/// The chunks of an outbound payload sent in the idx format, read back as `pb` chunks: string
+/// attributes become meta (chunk tags for chunks), numbers metrics.
+#[allow(dead_code)]
+pub fn idx_chunks(payload: &pb::AgentPayload) -> Vec<pb::TraceChunk> {
+    use libdd_trace_protobuf::pb::idx::any_value::Value;
+    let mut out = Vec::new();
+    for tp in &payload.idx_tracer_payloads {
+        let s = |r: u32| tp.strings[r as usize].clone();
+        let split = |attrs: &std::collections::HashMap<u32, pb::idx::AnyValue>| {
+            let (mut meta, mut metrics) = (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            );
+            for (k, v) in attrs {
+                match &v.value {
+                    Some(Value::StringValueRef(r)) => {
+                        meta.insert(s(*k), s(*r));
+                    }
+                    Some(Value::DoubleValue(d)) => {
+                        metrics.insert(s(*k), *d);
+                    }
+                    _ => {}
+                }
+            }
+            (meta, metrics)
+        };
+        for c in &tp.chunks {
+            let spans = c
+                .spans
+                .iter()
+                .map(|sp| {
+                    let (meta, metrics) = split(&sp.attributes);
+                    pb::Span {
+                        service: s(sp.service_ref),
+                        name: s(sp.name_ref),
+                        span_id: sp.span_id,
+                        parent_id: sp.parent_id,
+                        meta,
+                        metrics,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            out.push(pb::TraceChunk {
+                priority: c.priority,
+                origin: s(c.origin_ref),
+                tags: split(&c.attributes).0,
+                spans,
+                dropped_trace: c.dropped_trace,
+            });
+        }
+    }
+    out
 }

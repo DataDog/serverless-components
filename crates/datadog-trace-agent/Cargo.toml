@@ -26,11 +26,14 @@ serde = { version = "1.0.145", features = ["derive"] }
 serde_json = "1.0"
 thiserror = { version = "1.0.58", default-features = false }
 libdd-capabilities = "4.0.1"
-libdd-capabilities-impl = "9.0.0"
-libdd-library-config = { version = "5.0.1", features = ["otel-thread-ctx"] }
-libdd-trace-protobuf = "5.1.1"
-libdd-trace-stats = { version = "13.0.0", features = ["stats-obfuscation"] }
+libdd-capabilities-impl = "9.1.0"
+libdd-library-config = { version = "5.1.0", features = ["otel-thread-ctx"] }
+libdd-trace-protobuf = { version = "5.2.0", features = ["trace-model"] }
+libdd-trace-stats = { version = "14.0.0", features = ["stats-obfuscation"] }
 libdd-common = { workspace = true, features = ["https"] }
+libdd-types = "1.0.0"
+libdd-trace-normalization = "4.4.0"
+libdd-networking = { version = "1.0.0", features = ["https", "http-client"] }
 libdd-trace-obfuscation = { workspace = true, features = ["https"] }
 libdd-trace-utils = { workspace = true, features = ["https", "mini_agent"] }
 datadog-agent-trace-sampler = { path = "../datadog-agent-trace-sampler" }
@@ -41,10 +44,13 @@ reqwest = { version = "0.12.23", features = [
 ], default-features = false }
 bytes = "1.10.1"
 prost = "0.14.1"
+rmp-serde = "1.1.1"
+http-body = "1"
+regex = "1"
+opentelemetry-proto = { version = "=0.33.0", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
 
 [dev-dependencies]
 datadog-mock-intake = { path = "../datadog-mock-intake" }
-rmp-serde = "1.1.1"
 serial_test = "2.0.0"
 duplicate = "2.0.1"
 temp-env = "0.3.6"

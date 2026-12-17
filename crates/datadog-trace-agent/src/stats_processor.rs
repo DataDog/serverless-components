@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use async_trait::async_trait;
 use http_body_util::BodyExt;
 use hyper::{StatusCode, http};
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use tokio::sync::mpsc::Sender;
 use tracing::debug;
 
@@ -47,7 +47,7 @@ impl StatsProcessor for ServerlessStatsProcessor {
         // When the agent computes trace stats itself, tracer computed stats sent to this
         // endpoint are redundant and are dropped. The body is still drained so the
         // connection can be kept alive for the next request instead of being closed.
-        if config.agent_stats_computation_enabled {
+        if config.agent_stats_computation_enabled && !config.forward_client_stats {
             if let Err(err) = body.collect().await {
                 debug!("Error draining /v0.6/stats request body while dropping stats: {err}");
             }
@@ -110,8 +110,9 @@ mod tests {
     use crate::config::{Config, Tags};
     use crate::peer_tags::peer_tag_keys;
     use crate::stats_processor::{ServerlessStatsProcessor, StatsProcessor};
-    use libdd_common::{Endpoint, http_common};
+    use libdd_networking::http_common;
     use libdd_trace_utils::trace_utils;
+    use libdd_types::Endpoint;
 
     fn create_test_config(agent_stats_computation_enabled: bool) -> Config {
         Config {
@@ -124,23 +125,18 @@ mod tests {
             proxy_request_retry_backoff_base_ms: 100,
             verify_env_timeout_ms: 100,
             enqueue_permit_timeout_secs: 2,
-            trace_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/traces"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            trace_stats_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/stats"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            dsm_intake: Endpoint {
-                url: hyper::Uri::from_static(
-                    "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
-                ),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            trace_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/traces",
+            ))
+            .with_api_key("dummy_api_key"),
+            trace_stats_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/stats",
+            ))
+            .with_api_key("dummy_api_key"),
+            dsm_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
+            ))
+            .with_api_key("dummy_api_key"),
             dd_site: "datadoghq.com".to_string(),
             dd_apm_receiver_port: 8126,
             #[cfg(any(all(windows, feature = "windows-pipes"), test))]
@@ -152,17 +148,25 @@ mod tests {
             os: "linux".to_string(),
             obfuscation_config: ObfuscationConfig::new_from_env().unwrap(),
             proxy_url: None,
-            profiling_intake: Endpoint {
-                url: hyper::Uri::from_static("https://proxy.agent.notdog.com/proxy"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            profiling_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://proxy.agent.notdog.com/proxy",
+            ))
+            .with_api_key("dummy_api_key"),
             tags: Tags::from_env_string("env:test,service:my-service"),
             env: "test-env".to_string(),
             peer_tags: peer_tag_keys().unwrap(),
             experimental_features_enabled: false,
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
+            span_modifier: None,
+            target_tps: crate::config::DEFAULT_TARGET_TPS,
+            info_version: None,
+            client_drop_p0s: None,
+            profiling_extra_tags: None,
+            forward_client_stats: false,
+            discard_internal_spans: false,
+            drop_unsampled: false,
+            ignore_resources: Default::default(),
             agent_stats_computation_enabled,
             error_sampler: datadog_agent_trace_sampler::ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
@@ -192,5 +196,25 @@ mod tests {
         // nothing should have been sent to the stats flusher on this path
         assert!(rx.try_recv().is_err());
         drop(rx);
+    }
+
+    // With forward_client_stats (Go agent behavior), tracer stats are parsed and forwarded
+    // even when the agent computes stats: this invalid body reaches the deserializer.
+    #[tokio::test]
+    async fn test_process_stats_forwards_when_configured() {
+        let mut config = create_test_config(true);
+        config.forward_client_stats = true;
+        let (tx, _rx) = mpsc::channel(1);
+        let request = Request::builder()
+            .header("Content-Length", "17")
+            .body(http_common::Body::from_bytes(
+                hyper::body::Bytes::from_static(b"not valid msgpack"),
+            ))
+            .unwrap();
+        let response = ServerlessStatsProcessor {}
+            .process_stats(std::sync::Arc::new(config), request, tx)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

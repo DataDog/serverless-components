@@ -4,7 +4,7 @@
 use http_body_util::BodyExt;
 use hyper::service::service_fn;
 use hyper::{Method, Response, StatusCode, http};
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use serde_json::json;
 use std::io;
 use std::net::SocketAddr;
@@ -18,6 +18,8 @@ use tracing::{debug, error};
 
 use crate::http_utils::{log_and_create_http_response, verify_request_content_length};
 use crate::proxy_flusher::{ProxyFlusher, ProxyRequest, ProxyRequestKind};
+use crate::receiver::TraceVersion;
+use crate::receiver_proxy::{EVP_ALLOWED_HEADERS, ReceiverProxy};
 
 #[cfg(all(windows, feature = "windows-pipes"))]
 use tokio::net::windows::named_pipe::ServerOptions;
@@ -28,11 +30,36 @@ use libdd_trace_protobuf::pb;
 use libdd_trace_utils::trace_utils;
 use libdd_trace_utils::trace_utils::SendData;
 
-const TRACE_ENDPOINT_PATH: &str = "/v0.4/traces";
 const STATS_ENDPOINT_PATH: &str = "/v0.6/stats";
 const INFO_ENDPOINT_PATH: &str = "/info";
 const DSM_ENDPOINT_PATH: &str = "/v0.1/pipeline_stats";
 const PROFILING_ENDPOINT_PATH: &str = "/profiling/v1/input";
+/// The endpoints Go lists in /info (the legacy v0.1/v0.2 ones are hidden there).
+const INFO_ENDPOINTS: [&str; 23] = [
+    "/v0.3/traces",
+    "/v0.3/services",
+    "/v0.4/traces",
+    "/v0.4/services",
+    "/v0.5/traces",
+    "/v0.7/traces",
+    "/v1.0/traces",
+    "/profiling/v1/input",
+    "/telemetry/proxy/",
+    "/v0.6/stats",
+    "/v0.1/pipeline_stats",
+    "/openlineage/api/v1/lineage",
+    "/evp_proxy/v1/",
+    "/evp_proxy/v2/",
+    "/evp_proxy/v3/",
+    "/evp_proxy/v4/",
+    "/debugger/v1/input",
+    "/debugger/v1/diagnostics",
+    "/debugger/v2/input",
+    "/symdb/v1/input",
+    "/dogstatsd/v1/proxy",
+    "/dogstatsd/v2/proxy",
+    "/tracer_flare/v1",
+];
 const TRACER_PAYLOAD_CHANNEL_BUFFER_SIZE: usize = 10;
 const STATS_PAYLOAD_CHANNEL_BUFFER_SIZE: usize = 10;
 const PROXY_PAYLOAD_CHANNEL_BUFFER_SIZE: usize = 10;
@@ -123,6 +150,7 @@ impl MiniAgent {
         let trace_processor = self.trace_processor.clone();
         let stats_processor = self.stats_processor.clone();
         let endpoint_config = self.config.clone();
+        let receiver_proxy = Arc::new(ReceiverProxy::new(&self.config));
 
         let service = service_fn(move |req| {
             // called for each http request
@@ -134,6 +162,7 @@ impl MiniAgent {
             let mini_agent_metadata = Arc::clone(&mini_agent_metadata);
 
             let proxy_tx = proxy_tx.clone();
+            let receiver_proxy = Arc::clone(&receiver_proxy);
 
             MiniAgent::trace_endpoint_handler(
                 endpoint_config,
@@ -144,6 +173,7 @@ impl MiniAgent {
                 stats_tx,
                 mini_agent_metadata,
                 proxy_tx,
+                receiver_proxy,
             )
         });
 
@@ -605,9 +635,36 @@ impl MiniAgent {
         stats_tx: Sender<pb::ClientStatsPayload>,
         mini_agent_metadata: Arc<trace_utils::MiniAgentMetadata>,
         proxy_tx: Sender<ProxyRequest>,
+        receiver_proxy: Arc<ReceiverProxy>,
     ) -> http::Result<http_common::HttpResponse> {
+        let path = req.uri().path();
+        let go_profiling = path == PROFILING_ENDPOINT_PATH && config.profiling_extra_tags.is_some();
+        if go_profiling
+            || TraceVersion::from_path(path).is_none()
+                && !matches!(
+                    path,
+                    STATS_ENDPOINT_PATH
+                        | DSM_ENDPOINT_PATH
+                        | PROFILING_ENDPOINT_PATH
+                        | INFO_ENDPOINT_PATH
+                        | "/v0.3/services"
+                        | "/v0.4/services"
+                )
+        {
+            let response = receiver_proxy.handle(req).await;
+            // Go's mux answers unknown paths with this body.
+            return response.unwrap_or_else(|| {
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(http_common::Body::from("404 page not found\n"))
+            });
+        }
         match (req.method(), req.uri().path()) {
-            (&Method::PUT | &Method::POST, TRACE_ENDPOINT_PATH) => {
+            // Services are no longer sent to Datadog; Go answers OK.
+            (_, "/v0.3/services" | "/v0.4/services") => Response::builder()
+                .status(StatusCode::OK)
+                .body(http_common::Body::from("OK\n")),
+            (&Method::PUT | &Method::POST, p) if TraceVersion::from_path(p).is_some() => {
                 match trace_processor
                     .process_traces(config, req, trace_tx, mini_agent_metadata)
                     .await
@@ -656,14 +713,11 @@ impl MiniAgent {
                 }
             }
             (_, INFO_ENDPOINT_PATH) => match Self::info_handler(
-                config.dd_apm_receiver_port,
+                &config,
                 #[cfg(all(windows, feature = "windows-pipes"))]
                 config.dd_apm_windows_pipe_name.as_deref(),
                 #[cfg(not(all(windows, feature = "windows-pipes")))]
                 None,
-                config.dd_dogstatsd_port,
-                &config.peer_tags,
-                config.agent_stats_computation_enabled,
             ) {
                 Ok(res) => Ok(res),
                 Err(err) => log_and_create_http_response(
@@ -736,44 +790,85 @@ impl MiniAgent {
         }
     }
 
+    /// Go's /info (`pkg/trace/api/info.go`). The obfuscation block shows Go's defaults.
     fn info_handler(
-        dd_apm_receiver_port: u16,
+        config: &config::Config,
         dd_apm_windows_pipe_name: Option<&str>,
-        dd_dogstatsd_port: u16,
-        peer_tags: &[String],
-        agent_stats_computation_enabled: bool,
     ) -> http::Result<http_common::HttpResponse> {
         // pipe_name already includes \\.\pipe\ prefix from config
         let receiver_socket = dd_apm_windows_pipe_name.unwrap_or("");
-
-        let config_json = serde_json::json!({
-            "receiver_port": dd_apm_receiver_port,
-            "statsd_port": dd_dogstatsd_port,
-            "receiver_socket": receiver_socket
+        // When the agent computes stats from every trace, tracers must not drop P0 traces.
+        let client_drop_p0s = config
+            .client_drop_p0s
+            .unwrap_or(!config.agent_stats_computation_enabled);
+        let json_obfuscation = json!({"enabled": true, "keep_keys": []});
+        let sql = json!({
+            "replace_digits": false,
+            "keep_sql_alias": false,
+            "dollar_quoted_func": false,
+            "keep_null": false,
+            "keep_boolean": false,
+            "keep_positional_parameter": false,
+            "keep_trailing_semicolon": false,
+            "keep_identifier_quotation": false,
+            "replace_bind_parameter": false,
+            "remove_space_between_parentheses": false,
+            "keep_json_path": false,
+            "obfuscation_mode": ""
         });
-
-        // client_drop_p0s tells the tracer whether it should drop unsampled P0 traces.
-        // When the agent computes stats, tracers must send all traces to the agent
-        // so it can compute accurate stats. P0 traces must not be dropped by the tracer.
-        let client_drop_p0s = !agent_stats_computation_enabled;
-
-        let response_json = json!(
-            {
-                "endpoints": [
-                    TRACE_ENDPOINT_PATH,
-                    STATS_ENDPOINT_PATH,
-                    INFO_ENDPOINT_PATH,
-                    DSM_ENDPOINT_PATH,
-                    PROFILING_ENDPOINT_PATH
-                ],
-                "client_drop_p0s": client_drop_p0s,
-                "span_kinds_stats_computed": SPAN_KINDS_STATS_COMPUTED,
-                "peer_tags": peer_tags,
-                "config": config_json
-            }
-        );
+        let obfuscation = json!({
+            "elastic_search": true,
+            "mongo": true,
+            "sql_exec_plan": false,
+            "sql_exec_plan_normalize": false,
+            "sql_obfuscation_mode": "",
+            "tag_replace_rules": null,
+            "http": {"remove_query_string": false, "remove_path_digits": false},
+            "remove_stack_traces": false,
+            "redis": {"enabled": true, "remove_all_args": false},
+            "valkey": {"enabled": true, "remove_all_args": false},
+            "memcached": {"enabled": true, "keep_command": false},
+            "credit_cards": {"enabled": true, "luhn": false, "keep_values": []},
+            "sql": sql,
+            "elasticsearch": json_obfuscation,
+            "opensearch": json_obfuscation,
+            "mongodb": json_obfuscation
+        });
+        let mut response_json = json!({
+            "endpoints": INFO_ENDPOINTS,
+            "client_drop_p0s": client_drop_p0s,
+            "span_meta_structs": true,
+            "long_running_spans": true,
+            "span_events": true,
+            "evp_proxy_allowed_headers": EVP_ALLOWED_HEADERS,
+            "config": {
+                "default_env": config.env,
+                "target_tps": config.target_tps,
+                "max_eps": 200,
+                "receiver_port": config.dd_apm_receiver_port,
+                "receiver_socket": receiver_socket,
+                "connection_limit": 0,
+                "receiver_timeout": 0,
+                "max_request_bytes": config.max_request_content_length,
+                "statsd_port": config.dd_dogstatsd_port,
+                "max_memory": 500_000_000,
+                "max_cpu": 0.5,
+                "analyzed_spans_by_service": {},
+                "obfuscation": obfuscation,
+            },
+            "peer_tags": config.peer_tags,
+            "span_kinds_stats_computed": SPAN_KINDS_STATS_COMPUTED,
+            "obfuscation_version": 1,
+            "filter_tags": {},
+            "filter_tags_regex": {}
+        });
+        if let (Some(version), Some(obj)) = (&config.info_version, response_json.as_object_mut()) {
+            obj.insert("version".to_string(), json!(version));
+            obj.insert("git_commit".to_string(), json!(""));
+        }
         Response::builder()
             .status(200)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(http_common::Body::from(response_json.to_string()))
     }
 }

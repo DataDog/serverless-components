@@ -24,7 +24,7 @@ const MAX_RATE_INCREASE: f64 = 1.2;
 const SHRINK_CARDINALITY: u64 = 200;
 
 /// The core counting/rate-computation engine shared by every score sampler.
-struct Sampler {
+pub(crate) struct Sampler {
     /// Per-signature counts in a circular buffer of `NUM_BUCKETS`.
     seen: HashMap<Signature, [f32; NUM_BUCKETS]>,
     /// Counts of all signatures combined, in the same circular buffer.
@@ -42,7 +42,7 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn new(extra_rate: f64, target_tps: f64) -> Self {
+    pub(crate) fn new(extra_rate: f64, target_tps: f64) -> Self {
         Sampler {
             seen: HashMap::new(),
             all_sigs_seen: [0.0; NUM_BUCKETS],
@@ -55,7 +55,12 @@ impl Sampler {
     }
 
     /// Counts a trace against its signature and updates rates when buckets rotate.
-    fn count_weighted_sig(&mut self, now_unix_secs: i64, signature: Signature, n: f32) -> bool {
+    pub(crate) fn count_weighted_sig(
+        &mut self,
+        now_unix_secs: i64,
+        signature: Signature,
+        n: f32,
+    ) -> bool {
         let bucket_id = now_unix_secs / BUCKET_DURATION_SECS;
         let prev_bucket_id = self.last_bucket_id;
         self.last_bucket_id = bucket_id;
@@ -138,8 +143,7 @@ impl Sampler {
     }
 
     /// Returns the sampling rate for every known signature, plus the default rate.
-    #[cfg(test)]
-    fn get_all_signature_sample_rates(&self) -> (HashMap<Signature, f64>, f64) {
+    pub(crate) fn get_all_signature_sample_rates(&self) -> (HashMap<Signature, f64>, f64) {
         let rates = self
             .rates
             .iter()
@@ -150,7 +154,7 @@ impl Sampler {
 
     /// Rate applied to unknown signatures, from the moving max of all signatures
     /// seen and the lowest stored rate.
-    fn default_rate(&self) -> f64 {
+    pub(crate) fn default_rate(&self) -> f64 {
         if self.target_tps == 0.0 {
             return 0.0;
         }

@@ -1,0 +1,448 @@
+// Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds the tags that go on every span, like Go's `configureTags` (cmd/serverless-init/main.go).
+
+use std::collections::HashMap;
+
+use crate::workload::Workload;
+
+/// The build's version, like Go's `currentExtensionVersion`, which defaults to `xxx`.
+pub(crate) const VERSION: &str = match option_env!("DATADOG_INIT_VERSION") {
+    Some(v) => v,
+    None => "xxx",
+};
+
+/// Unified service tags, configured tags (`DD_TAGS`, then `DD_EXTRA_TAGS`) and cloud tags,
+/// later ones winning, plus the version tag for the mode.
+pub fn trace_tags(
+    workload: &Workload,
+    sidecar: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let mut tags = unified_service_tags(&get);
+    tags.extend(configured_tags(&get));
+    tags.extend(cloud_tags(workload, &get));
+    let version_key = if sidecar {
+        "_dd.datadog_sidecar_version"
+    } else {
+        "_dd.datadog_init_version"
+    };
+    tags.insert(version_key.to_string(), VERSION.to_string());
+    tags
+}
+
+/// Go's `MakeTraceAgentTags`: the span tags, plus `_dd.compute_stats:1` (ask the backend to
+/// compute stats) when `DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS` parses as true.
+pub fn trace_agent_tags(
+    mut tags: HashMap<String, String>,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    if crate::metrics::parse_bool(get("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS").as_deref()) {
+        tags.insert("_dd.compute_stats".to_string(), "1".to_string());
+    }
+    tags
+}
+
+/// Go's `FunctionTags`: unified service tags and configured tags, no cloud or version tags.
+/// The trace agent sends them sorted as the tracer payload's `_dd.tags.function`.
+pub fn function_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    let mut tags = unified_service_tags(&get);
+    tags.extend(configured_tags(&get));
+    tags
+}
+
+/// Go's high-cardinality tags, kept off the agent's DogStatsD tags (`MakeMetricAgentTags`).
+const HIGH_CARDINALITY: [&str; 11] = [
+    "container_id",
+    "gcr.container_id",
+    "gcrfx.container_id",
+    "replica_name",
+    "aca.replica.name",
+    "gcrj.execution_name",
+    "gcrj.container_id",
+    "gcrj.task_index",
+    "gcrj.task_attempt",
+    "gcrj.task_count",
+    "instance",
+];
+
+/// The tag sets for metrics, like Go's `configureTags` and `metrics.Tags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricTags {
+    /// DogStatsD metrics and the legacy-named start/shutdown metrics: the span tags without
+    /// the high-cardinality ones.
+    pub dogstatsd: HashMap<String, String>,
+    /// Enhanced metrics: unified service tags, configured tags, then the workload's base set.
+    pub enhanced: HashMap<String, String>,
+    /// The usage metric: unified service tags (from `DD_*` only), then the workload's usage set.
+    pub usage: HashMap<String, String>,
+}
+
+impl MetricTags {
+    pub fn new(
+        workload: &Workload,
+        sidecar: bool,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> MetricTags {
+        let mut dogstatsd = trace_tags(workload, sidecar, &get);
+        dogstatsd.retain(|k, _| !HIGH_CARDINALITY.contains(&k.as_str()));
+
+        let (base, usage_set) = enhanced_sets(workload, &cloud_tags(workload, &get));
+        let mut enhanced = unified_service_tags(&get);
+        enhanced.extend(configured_tags(&get));
+        enhanced.extend(base);
+        let mut usage = unified_service_tags(&get);
+        usage.extend(usage_set);
+
+        let version_key = if sidecar {
+            "datadog_sidecar_version"
+        } else {
+            "datadog_init_version"
+        };
+        for set in [&mut enhanced, &mut usage] {
+            set.insert(version_key.to_string(), VERSION.to_string());
+            set.insert("sidecar".to_string(), sidecar.to_string());
+        }
+        MetricTags {
+            dogstatsd,
+            enhanced,
+            usage,
+        }
+    }
+}
+
+/// Go's `GetEnhancedMetricTags`: the workload's base set and usage set, built from its cloud
+/// tags, with missing values as `unknown`. Only Container Apps is built so far.
+fn enhanced_sets(
+    workload: &Workload,
+    cloud: &HashMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let value = |k: &str| match cloud.get(k).map(String::as_str) {
+        None | Some("") => "unknown".to_string(),
+        Some(v) => v.to_string(),
+    };
+    let (base, usage): (&[(&str, &str)], (&str, &str)) = match workload {
+        Workload::ContainerApp { .. } => (
+            &[
+                ("name", "app_name"),
+                ("origin", "origin"),
+                ("region", "region"),
+                ("resource_group", "resource_group"),
+                ("revisionname", "revision"),
+                ("subscription_id", "subscription_id"),
+            ],
+            ("replica", "replica_name"),
+        ),
+        _ => return (HashMap::new(), HashMap::new()),
+    };
+    let base: HashMap<String, String> = base
+        .iter()
+        .map(|(tag, from)| (tag.to_string(), value(from)))
+        .collect();
+    let mut usage_set = base.clone();
+    usage_set.insert(usage.0.to_string(), value(usage.1));
+    (base, usage_set)
+}
+
+/// `env`, `service` and `version` from `DD_ENV`, `DD_SERVICE` and `DD_VERSION` when not empty,
+/// lowercased.
+fn unified_service_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    [
+        ("env", "DD_ENV"),
+        ("service", "DD_SERVICE"),
+        ("version", "DD_VERSION"),
+    ]
+    .into_iter()
+    .filter_map(|(tag, var)| {
+        get(var)
+            .filter(|v| !v.is_empty())
+            .map(|v| (tag.to_string(), v.to_lowercase()))
+    })
+    .collect()
+}
+
+/// `DD_TAGS` then `DD_EXTRA_TAGS`, split on whitespace and commas. Each `key:value` is
+/// lowercased; tags without a colon are dropped.
+fn configured_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    ["DD_TAGS", "DD_EXTRA_TAGS"]
+        .into_iter()
+        .filter_map(get)
+        .flat_map(|raw| {
+            raw.split(|c: char| c.is_whitespace() || c == ',')
+                .filter_map(|t| t.split_once(':'))
+                .map(|(k, v)| (k.to_lowercase(), v.to_lowercase()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The workload's `origin` value. Go also uses it for `_dd.origin` on spans that have none.
+pub fn origin(workload: &Workload) -> &'static str {
+    match workload {
+        Workload::MicroVm => "lambdamicrovm",
+        Workload::CloudRun { .. } => "cloudrun",
+        Workload::CloudRunJob => "cloudrunjobs",
+        Workload::ContainerApp { .. } => "containerapp",
+        Workload::AppService => "appservice",
+        Workload::Local => "local",
+    }
+}
+
+/// The workload's own tags. Only Container Apps is built so far.
+fn cloud_tags(
+    workload: &Workload,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    match workload {
+        Workload::ContainerApp { .. } => container_app_tags(get),
+        _ => HashMap::new(),
+    }
+}
+
+/// Go's `ContainerApp.GetTags`.
+fn container_app_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    let var = |k: &str| get(k).unwrap_or_default();
+    let app = var("CONTAINER_APP_NAME");
+    let suffix = var("CONTAINER_APP_ENV_DNS_SUFFIX");
+    let labels: Vec<&str> = suffix.split('.').collect();
+    let region = match labels.len() {
+        n if n >= 3 => labels[n - 3].to_string(),
+        _ => "unknown".to_string(),
+    };
+    let subscription = var("DD_AZURE_SUBSCRIPTION_ID");
+    let group = var("DD_AZURE_RESOURCE_GROUP");
+    let origin = origin(&Workload::ContainerApp { name: app.clone() });
+
+    let mut pairs = vec![
+        ("app_name", app.clone()),
+        ("aca.app.name", app.clone()),
+        ("region", region.clone()),
+        ("aca.app.region", region),
+        ("revision", var("CONTAINER_APP_REVISION")),
+        ("aca.app.revision", var("CONTAINER_APP_REVISION")),
+        ("replica_name", var("CONTAINER_APP_REPLICA_NAME")),
+        ("aca.replica.name", var("CONTAINER_APP_REPLICA_NAME")),
+        ("origin", origin.to_string()),
+        ("_dd.origin", origin.to_string()),
+    ];
+    if !subscription.is_empty() {
+        pairs.push(("subscription_id", subscription.clone()));
+        pairs.push(("aca.subscription.id", subscription.clone()));
+    }
+    if !group.is_empty() {
+        pairs.push(("resource_group", group.clone()));
+        pairs.push(("aca.resource.group", group.clone()));
+    }
+    if !subscription.is_empty() && !group.is_empty() && !app.is_empty() {
+        let id = format!(
+            "/subscriptions/{subscription}/resourcegroups/{group}/providers/microsoft.app/containerapps/{}",
+            app.to_lowercase()
+        );
+        pairs.push(("resource_id", id.clone()));
+        pairs.push(("aca.resource.id", id));
+    }
+    pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Env<'a> = &'a [(&'a str, &'a str)];
+
+    fn lookup<'a>(vars: Env<'a>) -> impl Fn(&str) -> Option<String> + 'a {
+        |k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    fn sorted(m: HashMap<String, String>) -> BTreeMap<String, String> {
+        m.into_iter().collect()
+    }
+
+    #[test]
+    fn container_app_tags_cases() {
+        for c in crate::cases::load("workloads.container-app-tags") {
+            let got = sorted(container_app_tags(|k| c.input.env.get(k).cloned()));
+            let want: BTreeMap<String, String> =
+                serde_yaml::from_value(c.expected["tags"].clone()).unwrap();
+            assert_eq!(got, want, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn trace_tags() {
+        let aca = Workload::ContainerApp {
+            name: "App".to_string(),
+        };
+        // (workload, sidecar, env) -> tags that must be present (key, value or None for absent)
+        type Case<'a> = (
+            &'a Workload,
+            bool,
+            Env<'a>,
+            &'a [(&'a str, Option<&'a str>)],
+        );
+        let cases: [Case; 4] = [
+            (
+                &aca,
+                false,
+                &[
+                    ("CONTAINER_APP_NAME", "App"),
+                    ("DD_ENV", "Prod"),
+                    ("DD_SERVICE", "Svc"),
+                    ("DD_VERSION", ""),
+                    ("DD_TAGS", "team:A env:from-tags,bad"),
+                ],
+                &[
+                    ("env", Some("from-tags")),
+                    ("service", Some("svc")),
+                    ("version", None),
+                    ("team", Some("a")),
+                    ("bad", None),
+                    ("app_name", Some("App")),
+                    ("_dd.datadog_init_version", Some(VERSION)),
+                    ("_dd.datadog_sidecar_version", None),
+                ],
+            ),
+            (
+                &aca,
+                false,
+                &[
+                    ("CONTAINER_APP_NAME", "App"),
+                    ("DD_TAGS", "origin:x a:1"),
+                    ("DD_EXTRA_TAGS", "a:2"),
+                ],
+                &[("origin", Some("containerapp")), ("a", Some("2"))],
+            ),
+            (
+                &Workload::Local,
+                true,
+                &[("DD_SERVICE", "S")],
+                &[
+                    ("service", Some("s")),
+                    ("_dd.datadog_sidecar_version", Some(VERSION)),
+                    ("_dd.datadog_init_version", None),
+                    ("origin", None),
+                ],
+            ),
+            (&Workload::Local, false, &[], &[("_dd.origin", None)]),
+        ];
+        for (w, sidecar, vars, want) in cases {
+            let got = super::trace_tags(w, sidecar, lookup(vars));
+            for (k, v) in want {
+                assert_eq!(got.get(*k).map(String::as_str), *v, "{vars:?} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn trace_agent_and_function_tags() {
+        // (env) -> (_dd.compute_stats, function tags)
+        type Case<'a> = (Env<'a>, Option<&'a str>, &'a [(&'a str, &'a str)]);
+        let cases: [Case; 4] = [
+            (&[], None, &[]),
+            (
+                &[("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "true")],
+                Some("1"),
+                &[],
+            ),
+            (
+                &[("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "yes")],
+                None,
+                &[],
+            ),
+            (
+                &[
+                    ("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "T"),
+                    ("DD_ENV", "Prod"),
+                    ("DD_TAGS", "Team:A"),
+                    ("CONTAINER_APP_NAME", "App"),
+                ],
+                Some("1"),
+                &[("env", "prod"), ("team", "a")],
+            ),
+        ];
+        for (vars, compute_stats, function) in cases {
+            let got = trace_agent_tags(HashMap::new(), lookup(vars));
+            assert_eq!(
+                got.get("_dd.compute_stats").map(String::as_str),
+                compute_stats,
+                "{vars:?}"
+            );
+            let want: BTreeMap<String, String> = function
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(sorted(function_tags(lookup(vars))), want, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn metric_tags() {
+        let vars: Env = &[
+            ("CONTAINER_APP_NAME", "App"),
+            ("CONTAINER_APP_REVISION", ""),
+            ("CONTAINER_APP_REPLICA_NAME", "r1"),
+            ("CONTAINER_APP_ENV_DNS_SUFFIX", "localhost"),
+            ("DD_AZURE_RESOURCE_GROUP", "rg"),
+            ("DD_ENV", "Prod"),
+            ("DD_TAGS", "env:from-tags team:a"),
+        ];
+        let aca = Workload::ContainerApp {
+            name: "App".to_string(),
+        };
+        let got = MetricTags::new(&aca, false, lookup(vars));
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let enhanced = [
+            ("env", "from-tags"),
+            ("team", "a"),
+            ("name", "App"),
+            ("origin", "containerapp"),
+            ("region", "unknown"),
+            ("resource_group", "rg"),
+            ("revisionname", "unknown"),
+            ("subscription_id", "unknown"),
+            ("datadog_init_version", VERSION),
+            ("sidecar", "false"),
+        ];
+        assert_eq!(sorted(got.enhanced), map(&enhanced));
+        let usage = [
+            ("env", "prod"),
+            ("name", "App"),
+            ("origin", "containerapp"),
+            ("region", "unknown"),
+            ("resource_group", "rg"),
+            ("revisionname", "unknown"),
+            ("subscription_id", "unknown"),
+            ("replica", "r1"),
+            ("datadog_init_version", VERSION),
+            ("sidecar", "false"),
+        ];
+        assert_eq!(sorted(got.usage), map(&usage));
+        let dogstatsd = [
+            ("env", "from-tags"),
+            ("team", "a"),
+            ("app_name", "App"),
+            ("aca.app.name", "App"),
+            ("region", "unknown"),
+            ("aca.app.region", "unknown"),
+            ("revision", ""),
+            ("aca.app.revision", ""),
+            ("resource_group", "rg"),
+            ("aca.resource.group", "rg"),
+            ("origin", "containerapp"),
+            ("_dd.origin", "containerapp"),
+            ("_dd.datadog_init_version", VERSION),
+        ];
+        assert_eq!(sorted(got.dogstatsd), map(&dogstatsd));
+    }
+}

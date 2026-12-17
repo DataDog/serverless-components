@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::aggregator::AggregatorHandle;
 use crate::errors::ParseError;
-use crate::metric::{Metric, id, parse};
+use crate::metric::{Metric, id, parse, parse_with_histograms_and_sets};
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, error, trace, warn};
 
@@ -53,6 +53,19 @@ pub struct DogStatsDConfig {
     /// Internal queue capacity between the socket reader and metric processor.
     /// Defaults to 1024. Increase if the processor can't keep up with burst traffic.
     pub queue_size: Option<usize>,
+    /// Accept histograms, timings and sets (see `metric::parse_with_histograms_and_sets`)
+    /// instead of dropping them.
+    pub histograms_and_sets: bool,
+    /// Remove `host:` tags from metrics, as the Go Agent does in serverless mode.
+    pub drop_host_tag: bool,
+}
+
+/// How received messages become metrics.
+#[derive(Debug, Clone, Default)]
+struct MessageRules {
+    namespace: Option<String>,
+    histograms_and_sets: bool,
+    drop_host_tag: bool,
 }
 
 /// Represents the source of a DogStatsD message. Varies by transport method.
@@ -185,7 +198,7 @@ pub struct DogStatsD {
     cancel_token: tokio_util::sync::CancellationToken,
     aggregator_handle: AggregatorHandle,
     transport: Transport,
-    metric_namespace: Option<String>,
+    rules: MessageRules,
     buf_size: usize,
     queue_size: usize,
 }
@@ -299,7 +312,11 @@ impl DogStatsD {
             cancel_token,
             aggregator_handle,
             transport,
-            metric_namespace: config.metric_namespace.clone(),
+            rules: MessageRules {
+                namespace: config.metric_namespace.clone(),
+                histograms_and_sets: config.histograms_and_sets,
+                drop_host_tag: config.drop_host_tag,
+            },
             buf_size,
             queue_size,
         }
@@ -325,7 +342,7 @@ impl DogStatsD {
             cancel_token,
             aggregator_handle,
             transport,
-            metric_namespace,
+            rules,
             buf_size,
             queue_size,
         } = self;
@@ -352,14 +369,7 @@ impl DogStatsD {
                     .await;
                 });
 
-                process_loop(
-                    &mut rx,
-                    &cancel_token,
-                    &aggregator_handle,
-                    metric_namespace.as_deref(),
-                    pool_tx,
-                )
-                .await;
+                process_loop(&mut rx, &cancel_token, &aggregator_handle, &rules, pool_tx).await;
             }
             #[cfg(all(windows, feature = "windows-pipes"))]
             Transport::NamedPipe {
@@ -377,7 +387,7 @@ impl DogStatsD {
                     },
                     &cancel_token,
                     &aggregator_handle,
-                    metric_namespace.as_deref(),
+                    &rules,
                     buf_size,
                     queue_size,
                 )
@@ -402,12 +412,7 @@ impl DogStatsD {
             .read_into(&mut buf)
             .await
             .expect("didn't receive data");
-        process_packet(
-            &buf[..len],
-            &src,
-            &self.aggregator_handle,
-            self.metric_namespace.as_deref(),
-        );
+        process_packet(&buf[..len], &src, &self.aggregator_handle, &self.rules);
     }
 }
 
@@ -541,7 +546,7 @@ async fn process_loop(
     rx: &mut tokio::sync::mpsc::Receiver<Packet>,
     cancel: &tokio_util::sync::CancellationToken,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rules: &MessageRules,
     pool: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
     loop {
@@ -549,7 +554,7 @@ async fn process_loop(
             packet = rx.recv() => {
                 match packet {
                     Some(packet) => {
-                        process_packet(packet.data(), &packet.source, aggregator, namespace);
+                        process_packet(packet.data(), &packet.source, aggregator, rules);
                         if packet.is_pooled() {
                             let _ = pool.send(packet.buf);
                         }
@@ -559,7 +564,7 @@ async fn process_loop(
             }
             _ = cancel.cancelled() => {
                 while let Ok(packet) = rx.try_recv() {
-                    process_packet(packet.data(), &packet.source, aggregator, namespace);
+                    process_packet(packet.data(), &packet.source, aggregator, rules);
                     if packet.is_pooled() {
                         let _ = pool.send(packet.buf);
                     }
@@ -575,7 +580,7 @@ fn process_packet(
     buf: &[u8],
     src: &MessageSource,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rules: &MessageRules,
 ) {
     if buf.is_empty() {
         debug!("Received empty buffer from {}, skipping", src);
@@ -603,7 +608,7 @@ fn process_packet(
         .filter(|m| !m.is_empty())
         .count();
     trace!("Packet contains {} metric strings", metric_count_in_packet);
-    insert_metrics(statsd_metric_strings.into_iter(), aggregator, namespace);
+    insert_metrics(statsd_metric_strings.into_iter(), aggregator, rules);
 }
 
 fn prepend_namespace(namespace: &str, metric: &mut Metric) {
@@ -644,14 +649,19 @@ enum Rejected {
 }
 
 /// Parses one message, or says why it is not a metric this server sends.
-fn classify(m: &str) -> Result<Metric, Rejected> {
+fn classify(m: &str, histograms_and_sets: bool) -> Result<Metric, Rejected> {
     if m.starts_with("_sc|") {
         return Err(Rejected::Dropped(Dropped::ServiceCheck));
     }
     if m.starts_with("_e{") {
         return Err(Rejected::Dropped(Dropped::Event));
     }
-    parse(m).map_err(|e| match &e {
+    let parsed = if histograms_and_sets {
+        parse_with_histograms_and_sets(m)
+    } else {
+        parse(m)
+    };
+    parsed.map_err(|e| match &e {
         ParseError::UnsupportedType(t) => match t.as_str() {
             "h" => Rejected::Dropped(Dropped::Histogram),
             "ms" => Rejected::Dropped(Dropped::Timing),
@@ -698,7 +708,7 @@ fn log_dropped(kind: Dropped, m: &str) {
 }
 
 /// Parses metric strings, applies optional namespace, and sends them to the aggregator.
-fn insert_metrics<'a, I>(msg: I, aggregator: &AggregatorHandle, namespace: Option<&str>)
+fn insert_metrics<'a, I>(msg: I, aggregator: &AggregatorHandle, rules: &MessageRules)
 where
     I: Iterator<Item = &'a str>,
 {
@@ -712,7 +722,7 @@ where
                 && !m.starts_with("aws.lambda.enhanced.invocations")
         })
         .map(|m| m.replace('\n', ""))
-        .filter_map(|m| match classify(m.as_str()) {
+        .filter_map(|m| match classify(m.as_str(), rules.histograms_and_sets) {
             Ok(metric) => Some(metric),
             Err(Rejected::Dropped(kind)) => {
                 log_dropped(kind, &m);
@@ -724,7 +734,13 @@ where
             }
         })
         .map(|mut metric| {
-            if let Some(ns) = namespace {
+            if rules.drop_host_tag
+                && let Some(tags) = metric.tags.as_mut()
+            {
+                tags.remove_key("host");
+                metric.id = id(metric.name, &metric.tags, metric.timestamp);
+            }
+            if let Some(ns) = rules.namespace.as_deref() {
                 prepend_namespace(ns, &mut metric);
             }
             metric
@@ -877,7 +893,7 @@ async fn spin_named_pipe(
     queue: QueueEnds,
     cancel_token: &tokio_util::sync::CancellationToken,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rules: &MessageRules,
     buf_size: usize,
     queue_size: usize,
 ) {
@@ -930,7 +946,7 @@ async fn spin_named_pipe(
 
     tokio::join!(
         supervise,
-        process_loop(&mut rx, &stop, aggregator, namespace, pool_tx)
+        process_loop(&mut rx, &stop, aggregator, rules, pool_tx)
     );
 }
 
@@ -1088,24 +1104,44 @@ mod tests {
 
     #[test]
     fn test_classify_dropped() {
+        // (message, dropped by default, dropped with histograms_and_sets)
         let cases = [
-            ("m:1|c", None),
-            ("m:1|h", Some(Dropped::Histogram)),
-            ("m:0.5|ms|#env:dev", Some(Dropped::Timing)),
-            ("users:alice|s", Some(Dropped::Set)),
-            ("_sc|servicecheck|0", Some(Dropped::ServiceCheck)),
-            ("_e{5,10}:event|test event", Some(Dropped::Event)),
+            ("m:1|c", None, None),
+            ("m:1|h", Some(Dropped::Histogram), None),
+            ("m:0.5|ms|#env:dev", Some(Dropped::Timing), None),
+            ("users:alice|s", Some(Dropped::Set), None),
+            (
+                "_sc|servicecheck|0",
+                Some(Dropped::ServiceCheck),
+                Some(Dropped::ServiceCheck),
+            ),
+            (
+                "_e{5,10}:event|test event",
+                Some(Dropped::Event),
+                Some(Dropped::Event),
+            ),
         ];
-        for (m, expected) in cases {
-            let dropped = match classify(m) {
-                Err(Rejected::Dropped(kind)) => Some(kind),
-                Ok(_) => None,
-                Err(Rejected::Invalid(e)) => panic!("{m}: {e}"),
-            };
-            assert_eq!(dropped, expected, "{m}");
+        for (m, by_default, with_histograms) in cases {
+            for (histograms_and_sets, expected) in [(false, by_default), (true, with_histograms)] {
+                let dropped = match classify(m, histograms_and_sets) {
+                    Err(Rejected::Dropped(kind)) => Some(kind),
+                    Ok(_) => None,
+                    Err(Rejected::Invalid(e)) => panic!("{m}: {e}"),
+                };
+                assert_eq!(
+                    dropped, expected,
+                    "{m} histograms_and_sets={histograms_and_sets}"
+                );
+            }
         }
-        assert!(matches!(classify("m:x|c"), Err(Rejected::Invalid(_))));
-        assert!(matches!(classify("m:1|q"), Err(Rejected::Invalid(_))));
+        assert!(matches!(
+            classify("m:x|c", false),
+            Err(Rejected::Invalid(_))
+        ));
+        assert!(matches!(
+            classify("m:1|q", false),
+            Err(Rejected::Invalid(_))
+        ));
     }
 
     #[test]
@@ -1154,6 +1190,33 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         assert_eq!(response.series.len(), 1);
         assert_eq!(response.series[0].series.len(), 3);
         assert_eq!(response.distributions.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_dogstatsd_go_agent_rules() {
+        let rules = MessageRules {
+            histograms_and_sets: true,
+            drop_host_tag: true,
+            ..MessageRules::default()
+        };
+        let response = consume_with_rules("h:5|h|#host:a,k:v\ns:x|s\ng:1|g|#host:b", rules).await;
+        let mut got: Vec<(String, Vec<String>)> = response.series[0]
+            .series
+            .iter()
+            .map(|m| (m.metric.to_string(), m.tags.clone()))
+            .collect();
+        got.sort();
+        let kv = vec!["k:v".to_string()];
+        let want = vec![
+            ("g".to_string(), vec![]),
+            ("h.95percentile".to_string(), kv.clone()),
+            ("h.avg".to_string(), kv.clone()),
+            ("h.count".to_string(), kv.clone()),
+            ("h.max".to_string(), kv.clone()),
+            ("h.median".to_string(), kv.clone()),
+            ("s".to_string(), vec![]),
+        ];
+        assert_eq!(got, want);
     }
 
     #[tokio::test]
@@ -1266,7 +1329,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
                 payload.as_bytes().to_vec(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0),
             )),
-            metric_namespace: None,
+            rules: MessageRules::default(),
             buf_size: custom_buf_size,
             queue_size: DEFAULT_QUEUE_SIZE,
         };
@@ -1297,6 +1360,8 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
             so_rcvbuf: None,
             buffer_size: Some(0),
             queue_size: None,
+            histograms_and_sets: false,
+            drop_host_tag: false,
         };
 
         let dogstatsd = DogStatsD::new(&config, handle.clone(), cancel_token).await;
@@ -1309,6 +1374,17 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
     async fn setup_and_consume_dogstatsd(
         statsd_string: &str,
         metric_namespace: Option<String>,
+    ) -> crate::aggregator::FlushResponse {
+        let rules = MessageRules {
+            namespace: metric_namespace,
+            ..MessageRules::default()
+        };
+        consume_with_rules(statsd_string, rules).await
+    }
+
+    async fn consume_with_rules(
+        statsd_string: &str,
+        rules: MessageRules,
     ) -> crate::aggregator::FlushResponse {
         // Create the aggregator service
         let (service, handle) =
@@ -1326,7 +1402,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
                 statsd_string.as_bytes().to_vec(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(111, 112, 113, 114)), 0),
             )),
-            metric_namespace,
+            rules,
             buf_size: DEFAULT_BUFFER_SIZE,
             queue_size: DEFAULT_QUEUE_SIZE,
         };
@@ -1353,7 +1429,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         let invalid_bytes: &[u8] = &[0xFF, 0xFE, b':', b'1', b'|', b'c'];
         let src =
             MessageSource::Network(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0));
-        process_packet(invalid_bytes, &src, &handle, None);
+        process_packet(invalid_bytes, &src, &handle, &MessageRules::default());
 
         assert!(logs_contain("Received non-UTF-8 packet"));
 
