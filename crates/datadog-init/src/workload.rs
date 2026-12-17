@@ -225,7 +225,20 @@ mod tests {
             name: "a".to_string(),
         };
         // (workload, start, shutdown, usage, default logs source)
-        let cases: [(Workload, &[&str], &[&str], &str, &str); 4] = [
+        let cases: [(Workload, &[&str], &[&str], &str, &str); 5] = [
+            (
+                Workload::AppService,
+                &[
+                    "azure.app_services.enhanced.cold_start",
+                    "azure.appservice.enhanced.cold_start",
+                ],
+                &[
+                    "azure.app_services.enhanced.shutdown",
+                    "azure.appservice.enhanced.shutdown",
+                ],
+                "azure.app_services.enhanced.instance",
+                "appservice",
+            ),
             (
                 aca,
                 &[

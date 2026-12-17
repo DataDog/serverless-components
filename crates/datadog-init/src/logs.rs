@@ -264,7 +264,7 @@ impl Logs {
             (None, None)
         };
 
-        if let Some(pattern) = get("DD_SERVERLESS_LOG_PATH") {
+        if let Some(pattern) = tail_path(workload, &get) {
             tailer::start(&pattern, tailer::scan_period(&get), Arc::clone(&shaper));
         }
 
@@ -309,9 +309,113 @@ impl Logs {
     }
 }
 
+/// Go's `createFileTailingSource`: the path or glob to tail. On App Service with
+/// `DD_AAS_INSTANCE_LOGGING_ENABLED` `true` or `1` (any case), the instance's own files under
+/// `/home/LogFiles` replace `DD_SERVERLESS_LOG_PATH`; a non-empty
+/// `DD_AAS_INSTANCE_LOG_FILE_DESCRIPTOR` narrows them. Variables in that path are expanded.
+fn tail_path(workload: &Workload, get: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    let instance = get("DD_AAS_INSTANCE_LOGGING_ENABLED")
+        .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"));
+    if *workload == Workload::AppService && instance {
+        let path = match get("DD_AAS_INSTANCE_LOG_FILE_DESCRIPTOR").filter(|d| !d.is_empty()) {
+            Some(d) => format!("/home/LogFiles/*$COMPUTERNAME*{d}.log"),
+            None => "/home/LogFiles/*$COMPUTERNAME*.log".to_string(),
+        };
+        return Some(expand_env(&path, get));
+    }
+    get("DD_SERVERLESS_LOG_PATH")
+}
+
+/// Go's `os.ExpandEnv` for `$NAME` and `${NAME}` (unset is empty). Any other `$` is kept.
+fn expand_env(s: &str, get: &impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, len) = if let Some(braced) = after.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], end + 2),
+                None => ("", 0),
+            }
+        } else {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        if name.is_empty() {
+            out.push('$');
+            rest = after;
+        } else {
+            out.push_str(&get(name).unwrap_or_default());
+            rest = &after[len..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_path_like_go() {
+        let aas = Workload::AppService;
+        let aca = Workload::ContainerApp {
+            name: "a".to_string(),
+        };
+        const PATH: (&str, &str) = ("DD_SERVERLESS_LOG_PATH", "/tmp/*.log");
+        const HOST: (&str, &str) = ("COMPUTERNAME", "host1");
+        // (workload, env, path tailed)
+        type Case<'a> = (&'a Workload, &'a [(&'a str, &'a str)], Option<&'a str>);
+        let cases: [Case; 7] = [
+            (&aas, &[PATH], Some("/tmp/*.log")),
+            (&aas, &[], None),
+            (
+                &aas,
+                &[PATH, HOST, ("DD_AAS_INSTANCE_LOGGING_ENABLED", "TRUE")],
+                Some("/home/LogFiles/*host1*.log"),
+            ),
+            (
+                &aas,
+                &[
+                    HOST,
+                    ("DD_AAS_INSTANCE_LOGGING_ENABLED", "1"),
+                    ("DD_AAS_INSTANCE_LOG_FILE_DESCRIPTOR", "_${HOST_X}app"),
+                ],
+                Some("/home/LogFiles/*host1*_app.log"),
+            ),
+            (
+                &aas,
+                &[
+                    HOST,
+                    ("DD_AAS_INSTANCE_LOGGING_ENABLED", "1"),
+                    ("DD_AAS_INSTANCE_LOG_FILE_DESCRIPTOR", ""),
+                ],
+                Some("/home/LogFiles/*host1*.log"),
+            ),
+            (
+                &aas,
+                &[PATH, ("DD_AAS_INSTANCE_LOGGING_ENABLED", "yes")],
+                Some("/tmp/*.log"),
+            ),
+            (
+                &aca,
+                &[PATH, ("DD_AAS_INSTANCE_LOGGING_ENABLED", "true")],
+                Some("/tmp/*.log"),
+            ),
+        ];
+        for (w, vars, want) in cases {
+            let get = |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            };
+            assert_eq!(tail_path(w, &get).as_deref(), want, "{w:?} {vars:?}");
+        }
+    }
 
     #[test]
     fn stdout_lines_split_like_go() {

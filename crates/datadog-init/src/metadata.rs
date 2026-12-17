@@ -4,7 +4,8 @@
 //! The serverless-init metadata payload (Go's `comp/metadata/serverlessinit`): one `startup`
 //! report of the workload's identity to `/api/v1/metadata`, when
 //! `DD_SERVERLESS_INIT_METADATA_ENABLED` is true. Go waits for the identity (a non-empty
-//! resource ID) and never sends without one. Only Container Apps reports an identity so far.
+//! resource ID) and never sends without one. Container Apps and App Service report an identity
+//! so far.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,8 @@ pub struct Identity {
     pub region: String,
     pub azure_subscription_id: String,
     pub azure_resource_group: String,
+    /// Raw runtime values in priority order, before the wrapped command's runtime.
+    pub runtime_candidates: Vec<String>,
 }
 
 /// Go's `GetMetadata` for the workload, or `None` while the resource ID is empty (Go never
@@ -71,11 +74,54 @@ pub fn identity(workload: &Workload, get: impl Fn(&str) -> Option<String>) -> Op
                 region,
                 azure_subscription_id: sub,
                 azure_resource_group: rg,
+                runtime_candidates: Vec::new(),
+            }
+        }
+        // Go's `AppService.GetMetadata`: a web app's ARM ID is lowercased (payload only), a
+        // function app's keeps its case. No parent.
+        Workload::AppService => {
+            let tags = crate::tags::app_service_tags(&get);
+            let tag = |k: &str| tags.get(k).cloned().unwrap_or_default();
+            let function_app = get("FUNCTIONS_WORKER_RUNTIME").is_some();
+            let resource = tag("aas.resource.id");
+            Identity {
+                workload_type: if function_app {
+                    "azure_function"
+                } else {
+                    "azure_app_service"
+                },
+                resource_id: if function_app {
+                    resource
+                } else {
+                    resource.to_lowercase()
+                },
+                parent_resource_id: String::new(),
+                resource_name: var("WEBSITE_SITE_NAME"),
+                region: var("REGION_NAME"),
+                azure_subscription_id: tag("aas.subscription.id"),
+                azure_resource_group: tag("aas.resource.group"),
+                runtime_candidates: vec![
+                    var("FUNCTIONS_WORKER_RUNTIME"),
+                    stack_runtime(&var("WEBSITE_STACK")).to_string(),
+                ],
             }
         }
         _ => return None,
     };
     (!identity.resource_id.trim().is_empty()).then_some(identity)
+}
+
+/// Go's `appServiceStackRuntime`: DOCKER, SITECONTAINERS and other stacks name no runtime.
+fn stack_runtime(stack: &str) -> &'static str {
+    match stack {
+        "NODE" => "Node.js",
+        "PYTHON" => "Python",
+        "JAVA" | "TOMCAT" => "Java",
+        "DOTNETCORE" => ".NET",
+        "PHP" => "PHP",
+        "RUBY" => "Ruby",
+        _ => "",
+    }
 }
 
 /// Go's `resolveRuntime`: the override, then the workload's candidates, then the runtime of
@@ -161,7 +207,7 @@ pub fn fields(
         .unwrap_or_else(|| DEFAULT_SITE.to_string());
     let runtime = resolve_runtime(
         &get("DD_SERVERLESS_METADATA_RUNTIME").unwrap_or_default(),
-        &[],
+        &identity.runtime_candidates,
         command,
     );
     let agent_version = env!("CARGO_PKG_VERSION");
@@ -382,6 +428,82 @@ mod tests {
             }
         }
         assert_eq!(identity(&Workload::Local, lookup(&full)), None);
+    }
+
+    #[test]
+    fn app_service_identity() {
+        const ID: &str =
+            "/subscriptions/Sub/resourcegroups/RG/providers/microsoft.web/sites/My-Site";
+        let base = [
+            ("WEBSITE_STACK", "NODE"),
+            ("WEBSITE_SITE_NAME", "My-Site"),
+            ("REGION_NAME", "East US"),
+            ("WEBSITE_OWNER_NAME", "Sub+RG-EastUSwebspace"),
+            ("WEBSITE_RESOURCE_GROUP", "RG"),
+        ];
+        // (name, extra env, workload type, resource ID or None for no identity, runtime)
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+            Option<String>,
+            &'a str,
+        );
+        let cases: [Case; 4] = [
+            (
+                "web app: lowercased ARM ID, runtime from the stack",
+                &[],
+                "azure_app_service",
+                Some(ID.to_lowercase()),
+                "Node.js",
+            ),
+            (
+                "function app: ARM ID keeps its case, worker runtime first",
+                &[("FUNCTIONS_WORKER_RUNTIME", "dotnet-isolated")],
+                "azure_function",
+                Some(ID.to_string()),
+                "dotnet-isolated",
+            ),
+            (
+                "DOCKER stack names no runtime",
+                &[("WEBSITE_STACK", "DOCKER")],
+                "azure_app_service",
+                Some(ID.to_lowercase()),
+                "",
+            ),
+            (
+                "owner without +: no resource ID, no identity",
+                &[("WEBSITE_OWNER_NAME", "Sub")],
+                "",
+                None,
+                "",
+            ),
+        ];
+        for (name, extra, workload_type, resource, runtime) in cases {
+            let mut vars: Vec<(&str, &str)> = base.to_vec();
+            vars.retain(|(k, _)| !extra.iter().any(|(e, _)| e == k));
+            vars.extend_from_slice(extra);
+            let get = lookup(&vars);
+            let got = identity(&Workload::detect(&get), &get);
+            let Some(resource) = resource else {
+                assert_eq!(got, None, "{name}");
+                continue;
+            };
+            let got = got.unwrap_or_else(|| panic!("{name}: no identity"));
+            assert_eq!(got.workload_type, workload_type, "{name}");
+            assert_eq!(got.resource_id, resource, "{name}");
+            assert_eq!(got.parent_resource_id, "", "{name}");
+            assert_eq!(got.region, "East US", "{name}");
+            assert_eq!(got.azure_subscription_id, "Sub", "{name}");
+            assert_eq!(got.azure_resource_group, "RG", "{name}");
+            let f = fields(&got, &HashMap::new(), true, &[], 0, &get);
+            let want = if runtime.is_empty() {
+                Value::Null
+            } else {
+                Value::String(runtime.to_string())
+            };
+            assert_eq!(f["runtime"], want, "{name}");
+        }
     }
 
     #[test]

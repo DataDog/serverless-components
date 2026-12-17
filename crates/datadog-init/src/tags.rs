@@ -113,7 +113,7 @@ impl MetricTags {
 }
 
 /// Go's `GetEnhancedMetricTags`: the workload's base set and usage set, built from its cloud
-/// tags, with missing values as `unknown`. Only Container Apps is built so far.
+/// tags, with missing values as `unknown`. Only Container Apps and App Service are built so far.
 fn enhanced_sets(
     workload: &Workload,
     cloud: &HashMap<String, String>,
@@ -133,6 +133,16 @@ fn enhanced_sets(
                 ("subscription_id", "subscription_id"),
             ],
             ("replica", "replica_name"),
+        ),
+        Workload::AppService => (
+            &[
+                ("name", "app_name"),
+                ("origin", "origin"),
+                ("region", "region"),
+                ("resource_group", "aas.resource.group"),
+                ("subscription_id", "aas.subscription.id"),
+            ],
+            ("instance", "aas.environment.instance_name"),
         ),
         _ => return (HashMap::new(), HashMap::new()),
     };
@@ -189,14 +199,94 @@ pub fn origin(workload: &Workload) -> &'static str {
     }
 }
 
-/// The workload's own tags. Only Container Apps is built so far.
+/// The workload's own tags. Only Container Apps and App Service are built so far.
 fn cloud_tags(
     workload: &Workload,
     get: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     match workload {
         Workload::ContainerApp { .. } => container_app_tags(get),
+        Workload::AppService => app_service_tags(get),
         _ => HashMap::new(),
+    }
+}
+
+/// Go's `AppService.GetTags`: `app_name`, `region` (even when empty), origin, and
+/// `traceutil.GetAppServicesTags`. Only the Linux runtime lookup is built (datadog-init runs on
+/// Linux), so the Windows extension-version tag is never added.
+pub(crate) fn app_service_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    let var = |k: &str| get(k).unwrap_or_default();
+    let or_unknown = |k: &str| get(k).unwrap_or_else(|| "unknown".to_string());
+    let site = var("WEBSITE_SITE_NAME");
+    let group = var("WEBSITE_RESOURCE_GROUP");
+    // The part of WEBSITE_OWNER_NAME before `+`, only when there is a `+`.
+    let subscription = var("WEBSITE_OWNER_NAME")
+        .split_once('+')
+        .map(|(s, _)| s.to_string())
+        .unwrap_or_default();
+    let resource_id = if subscription.is_empty() || group.is_empty() || site.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "/subscriptions/{subscription}/resourcegroups/{group}/providers/microsoft.web/sites/{site}"
+        )
+    };
+    let origin = origin(&Workload::AppService);
+    let mut tags: HashMap<String, String> = [
+        ("app_name", site.clone()),
+        ("region", var("REGION_NAME")),
+        ("origin", origin.to_string()),
+        ("_dd.origin", origin.to_string()),
+        (
+            "aas.environment.instance_id",
+            or_unknown("WEBSITE_INSTANCE_ID"),
+        ),
+        ("aas.environment.instance_name", or_unknown("COMPUTERNAME")),
+        (
+            "aas.environment.os",
+            go_os(std::env::consts::OS).to_string(),
+        ),
+        ("aas.environment.runtime", linux_runtime(&get).to_string()),
+        ("aas.resource.group", group),
+        ("aas.resource.id", resource_id),
+        ("aas.site.kind", "app".to_string()),
+        ("aas.site.name", site),
+        ("aas.site.type", "app".to_string()),
+        ("aas.subscription.id", subscription),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    if let Some(runtime) = get("FUNCTIONS_WORKER_RUNTIME") {
+        tags.insert("aas.environment.runtime".to_string(), runtime);
+        tags.insert(
+            "aas.environment.function_runtime".to_string(),
+            var("FUNCTIONS_EXTENSION_VERSION"),
+        );
+        tags.insert("aas.site.kind".to_string(), "functionapp".to_string());
+    }
+    tags
+}
+
+/// Go's `runtime.GOOS` name for a Rust `std::env::consts::OS`.
+fn go_os(os: &str) -> &str {
+    match os {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+/// Go's `getLinuxRuntime`: the framework for `WEBSITE_STACK`.
+fn linux_runtime(get: impl Fn(&str) -> Option<String>) -> &'static str {
+    match get("WEBSITE_STACK").unwrap_or_default().as_str() {
+        "DOCKER" => "Container",
+        "" if get("DOCKER_SERVER_VERSION").is_some_and(|v| !v.is_empty()) => "Container",
+        "NODE" => "Node.js",
+        "PYTHON" => "Python",
+        "JAVA" | "TOMCAT" => "Java",
+        "DOTNETCORE" => ".NET",
+        "PHP" => "PHP",
+        _ => "unknown",
     }
 }
 
@@ -271,6 +361,31 @@ mod tests {
             let want: BTreeMap<String, String> =
                 serde_yaml::from_value(c.expected["tags"].clone()).unwrap();
             assert_eq!(got, want, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn app_service_tags_cases() {
+        let map = |v: &serde_yaml::Value| -> BTreeMap<String, String> {
+            serde_yaml::from_value(v.clone()).unwrap()
+        };
+        for c in crate::cases::load("workloads.app-service-tags") {
+            let tags = app_service_tags(|k| c.input.env.get(k).cloned());
+            let (enhanced, usage) = enhanced_sets(&Workload::AppService, &tags);
+            let mut want = map(&c.expected["tags"]);
+            // The case file is written for Linux.
+            want.insert(
+                "aas.environment.os".to_string(),
+                go_os(std::env::consts::OS).to_string(),
+            );
+            assert_eq!(sorted(tags), want, "{} tags", c.name);
+            assert_eq!(
+                sorted(enhanced),
+                map(&c.expected["enhanced"]),
+                "{} enhanced",
+                c.name
+            );
+            assert_eq!(sorted(usage), map(&c.expected["usage"]), "{} usage", c.name);
         }
     }
 
