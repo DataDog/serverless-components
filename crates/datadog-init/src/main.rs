@@ -141,13 +141,23 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
 
     // Both modes end with the same shutdown flush.
     let (code, run_error) = match mode {
-        lifecycle::Mode::Sidecar => (lifecycle::run_sidecar().await, None),
+        lifecycle::Mode::Sidecar => {
+            // Nothing writes to the capture here: drop it so the logs exit flush doesn't
+            // wait 1.5 s for it to close.
+            drop(capture);
+            (lifecycle::run_sidecar().await, None)
+        }
         lifecycle::Mode::InProcess => {
             lifecycle::run_in_process_with_error(&args, lifecycle::listen_for_signals(), capture)
                 .await
         }
     };
-    // Go submits the job span before it stops the trace agent.
+    // Go's shutdown order, each step with Go's limit: the shutdown metrics and the collector
+    // stop, the job span, the trace agent (2.5 s), the logs flush (1.5 s), the metadata stop
+    // hook (250 ms), then the metrics aggregator (2 s) and forwarder (3 s).
+    if let Some(metrics) = &metrics {
+        metrics.shutdown_metrics(code);
+    }
     if let (Some(job), Some(agent)) = (&job, &agent) {
         job.submit(agent.port, run_error.as_deref().map(|e| (e, code)))
             .await;
@@ -155,15 +165,14 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     if let Some(agent) = agent {
         agent.flush().await;
     }
-    if let Some(metrics) = metrics {
-        metrics.shutdown(code).await;
+    if let Some(logs) = logs {
+        logs.shutdown().await;
     }
-    // Go's metadata stop hook gets a 250 ms grace.
     if let Some(metadata) = metadata {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), metadata).await;
     }
-    if let Some(logs) = logs {
-        logs.shutdown().await;
+    if let Some(metrics) = metrics {
+        metrics.flush().await;
     }
     code
 }

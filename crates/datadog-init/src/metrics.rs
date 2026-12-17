@@ -31,7 +31,7 @@ use dogstatsd::{
 use crate::enhanced::{self, Enhanced};
 use crate::tags::MetricTags;
 use crate::workload::MetricNames;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 const DEFAULT_PORT: u16 = 8125;
 const DEFAULT_SITE: &str = "datadoghq.com";
@@ -39,8 +39,12 @@ const DEFAULT_SITE: &str = "datadoghq.com";
 const FLUSH_INTERVAL: Duration = Duration::from_secs(3);
 /// Go's forwarder HTTP timeout.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-/// Go bounds the final flush by the aggregator stop (2 s) plus the forwarder stop (3 s).
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Go's aggregator stop limit (`aggregator_stop_timeout`, main.go): the final flush, open
+/// buckets included, up to the payloads handed to the forwarder.
+const AGGREGATOR_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Go's forwarder stop limit (`forwarder_stop_timeout`, main.go): sending what the final flush
+/// queued.
+const FORWARDER_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -167,33 +171,51 @@ impl Metrics {
         Ok(metrics)
     }
 
-    /// Sends the agent's shutdown metrics (`exit_code` is the app's), then every metric.
-    pub async fn shutdown(&self, exit_code: i32) {
+    /// Go's `cloudService.Shutdown` and collector stop: records the agent's shutdown metrics
+    /// (`exit_code` is the app's). They are sent by the final `flush`.
+    pub fn shutdown_metrics(&self, exit_code: i32) {
         if let Some(e) = &self.enhanced {
             e.shutdown(exit_code);
         }
-        self.flush().await;
     }
 
-    /// Sends every metric, including the current bucket and pending OTLP metrics.
+    /// Go's last two shutdown steps: the aggregator stop (every metric, including the current
+    /// bucket and pending OTLP metrics, within 2 s), then the forwarder stop (sending them,
+    /// within 3 s). Each overrun logs Go's message and shutdown goes on.
     pub async fn flush(&self) {
-        let all = async {
+        let collect = async {
             if let Some(otlp) = &self.otlp {
                 otlp.flush().await;
             }
-            self.send(false).await;
+            self.collect(false).await
         };
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, all)
+        let Ok((series, distributions)) =
+            tokio::time::timeout(AGGREGATOR_STOP_TIMEOUT, collect).await
+        else {
+            error!("completing flushing data on Stop() timed out");
+            return;
+        };
+        if tokio::time::timeout(FORWARDER_STOP_TIMEOUT, self.deliver(series, distributions))
             .await
             .is_err()
         {
-            error!("datadog-init: metrics flush timed out");
+            warn!(
+                "Timeout emptying new transactions before stopping the forwarder {}s",
+                FORWARDER_STOP_TIMEOUT.as_secs()
+            );
         }
     }
 
     /// One Go demultiplexer flush: the buckets (only closed ones with `closed_only`), plus the
     /// heartbeat, to every endpoint.
     async fn send(&self, closed_only: bool) {
+        let (series, distributions) = self.collect(closed_only).await;
+        self.deliver(series, distributions).await;
+    }
+
+    /// The aggregator side of a flush: the buckets (only closed ones with `closed_only`) and the
+    /// heartbeat, as Go's serializer's one series and one sketches payload.
+    async fn collect(&self, closed_only: bool) -> (Vec<Series>, Vec<SketchPayload>) {
         let mut series = Vec::new();
         let mut distributions = Vec::new();
         // Go has one time sampler: a bucket holding the agent's own series also gets the
@@ -221,8 +243,11 @@ impl Metrics {
         for s in series {
             all.extend(s);
         }
-        let series = vec![all];
-        let distributions = merge_sketches(distributions);
+        (vec![all], merge_sketches(distributions))
+    }
+
+    /// The forwarder side of a flush: the payloads, plus the heartbeat, to every endpoint.
+    async fn deliver(&self, series: Vec<Series>, distributions: Vec<SketchPayload>) {
         let metrics = async {
             for f in &self.flushers {
                 f.flush_metrics(series.clone(), distributions.clone()).await;
