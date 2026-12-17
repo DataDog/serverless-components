@@ -50,6 +50,7 @@ pub struct Metrics {
     flushers: Vec<Flusher>,
     enhanced: Option<Arc<Enhanced>>,
     heartbeat: Heartbeat,
+    otlp: Option<crate::otlp::Pipeline>,
 }
 
 impl Metrics {
@@ -101,7 +102,7 @@ impl Metrics {
             };
             targets.push((prefix, key));
         }
-        let flushers = targets
+        let flushers: Vec<Flusher> = targets
             .iter()
             .map(|(prefix, key)| {
                 Flusher::new(FlusherConfig {
@@ -123,14 +124,24 @@ impl Metrics {
                 .collect(),
         };
         let mut enhanced = None;
+        let mut otlp = None;
         if api_key.is_some() {
-            if let Some(endpoint) =
-                get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT").filter(|e| !e.is_empty())
-            {
-                let port = get("DD_APM_RECEIVER_PORT")
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(8126);
-                crate::otlp::start(endpoint, own.clone(), port);
+            let http =
+                get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT").filter(|e| !e.is_empty());
+            let grpc =
+                get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_GRPC_ENDPOINT").filter(|e| !e.is_empty());
+            if http.is_some() || grpc.is_some() {
+                let pipeline = crate::otlp::Pipeline::new(flushers.clone());
+                if let Some(endpoint) = http {
+                    let port = get("DD_APM_RECEIVER_PORT")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(8126);
+                    crate::otlp::start_http(endpoint, pipeline.clone(), port);
+                }
+                if let Some(endpoint) = grpc {
+                    crate::otlp::start_grpc(endpoint, pipeline.clone());
+                }
+                otlp = Some(pipeline);
             }
             enhanced = enhanced::enabled(get("DD_ENHANCED_METRICS_ENABLED").as_deref())
                 .then(|| Arc::new(Enhanced::start(own.clone(), names, tags)));
@@ -142,6 +153,7 @@ impl Metrics {
             flushers,
             enhanced,
             heartbeat,
+            otlp,
         };
         let periodic = metrics.clone();
         tokio::spawn(async move {
@@ -163,9 +175,15 @@ impl Metrics {
         self.flush().await;
     }
 
-    /// Sends every metric, including the current bucket.
+    /// Sends every metric, including the current bucket and pending OTLP metrics.
     pub async fn flush(&self) {
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, self.send(false))
+        let all = async {
+            if let Some(otlp) = &self.otlp {
+                otlp.flush().await;
+            }
+            self.send(false).await;
+        };
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, all)
             .await
             .is_err()
         {

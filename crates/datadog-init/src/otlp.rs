@@ -1,110 +1,185 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP/HTTP receiver (`DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT`), a small part of Go's
-//! embedded OTel pipeline. `POST /v1/metrics` in protobuf or JSON: gauges and sums mapped like
-//! opentelemetry-mapping-go and added to the agent's own metric aggregator. `POST /v1/traces`
-//! goes to the trace agent's OTLP handler. One listener serves both, as in Go.
+//! OTLP receivers, a small part of Go's embedded OTel pipeline. HTTP
+//! (`DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT`): `POST /v1/metrics` in protobuf or JSON,
+//! and `POST /v1/traces` for the trace agent's OTLP handler, on one listener as in Go. gRPC
+//! (`DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_GRPC_ENDPOINT`): the metrics service's `Export`.
+//! Metrics are translated by `otlp_metrics` and, like Go's batch processor (200 ms) and
+//! serializer exporter, sent on their own, not through the aggregator.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
-use dogstatsd::aggregator::AggregatorHandle;
-use dogstatsd::metric::{Metric, MetricValue, SortedTags};
+use datadog_protos::metrics::{Dogsketch, Metadata, Origin, Sketch as ProtoSketch, SketchPayload};
+use dogstatsd::datadog::{PointType, Series};
+use dogstatsd::flusher::Flusher;
+use http_body::Frame;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use prost::Message as _;
-use serde_json::Value;
+use protobuf::MessageField;
 use tracing::{debug, error};
 
-// The OTLP metrics protobuf messages, only the fields read here.
-#[derive(Clone, PartialEq, prost::Message)]
-struct ExportRequest {
-    #[prost(message, repeated, tag = "1")]
-    resource_metrics: Vec<ResourceMetrics>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct ResourceMetrics {
-    #[prost(message, repeated, tag = "2")]
-    scope_metrics: Vec<ScopeMetrics>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct ScopeMetrics {
-    #[prost(message, optional, tag = "1")]
-    scope: Option<Scope>,
-    #[prost(message, repeated, tag = "2")]
-    metrics: Vec<OtlpMetric>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct Scope {
-    #[prost(string, tag = "1")]
-    name: String,
-    #[prost(string, tag = "2")]
-    version: String,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct OtlpMetric {
-    #[prost(string, tag = "1")]
-    name: String,
-    #[prost(message, optional, tag = "5")]
-    gauge: Option<Points>,
-    #[prost(message, optional, tag = "7")]
-    sum: Option<Points>,
-}
-/// A `Gauge` or a `Sum` (a gauge has no temporality or monotonic flag).
-#[derive(Clone, PartialEq, prost::Message)]
-struct Points {
-    #[prost(message, repeated, tag = "1")]
-    data_points: Vec<NumberDataPoint>,
-    #[prost(int32, tag = "2")]
-    aggregation_temporality: i32,
-    #[prost(bool, tag = "3")]
-    is_monotonic: bool,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct NumberDataPoint {
-    #[prost(message, repeated, tag = "7")]
-    attributes: Vec<KeyValue>,
-    #[prost(fixed64, tag = "3")]
-    time_unix_nano: u64,
-    #[prost(double, optional, tag = "4")]
-    as_double: Option<f64>,
-    #[prost(sfixed64, optional, tag = "6")]
-    as_int: Option<i64>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct KeyValue {
-    #[prost(string, tag = "1")]
-    key: String,
-    #[prost(message, optional, tag = "2")]
-    value: Option<AnyValue>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-struct AnyValue {
-    #[prost(string, optional, tag = "1")]
-    string_value: Option<String>,
-    #[prost(bool, optional, tag = "2")]
-    bool_value: Option<bool>,
-    #[prost(int64, optional, tag = "3")]
-    int_value: Option<i64>,
-    #[prost(double, optional, tag = "4")]
-    double_value: Option<f64>,
+use crate::otlp_metrics::{Kind, Output, Translator};
+
+/// Go's `MetricSourceOpenTelemetryCollectorUnknown` origin product.
+const OTLP_ORIGIN_PRODUCT: u32 = 19;
+/// Go's batch processor `flush_timeout`.
+const BATCH_TIMEOUT: Duration = Duration::from_millis(200);
+const GRPC_EXPORT_PATH: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+
+/// Translates OTLP metrics and sends them in batches to every metrics endpoint.
+#[derive(Clone)]
+pub struct Pipeline {
+    translator: Arc<Mutex<Translator>>,
+    pending: Arc<Mutex<Option<Output>>>,
+    flushers: Vec<Flusher>,
 }
 
-const DELTA: i32 = 1;
+impl Pipeline {
+    pub fn new(flushers: Vec<Flusher>) -> Pipeline {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default();
+        Pipeline {
+            translator: Arc::new(Mutex::new(Translator::new(start))),
+            pending: Arc::default(),
+            flushers,
+        }
+    }
 
-/// Previous values of cumulative monotonic sums, by name and tags.
-type Previous = Arc<Mutex<HashMap<(String, String), f64>>>;
+    /// Translates `request` and queues it; the first request of a batch sends it 200 ms later.
+    fn consume(&self, request: &ExportMetricsServiceRequest) {
+        let mapped = {
+            let mut t = self
+                .translator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            t.map(request)
+        };
+        let output = match mapped {
+            Ok(o) => o,
+            Err(e) => {
+                error!("datadog-init: OTLP metrics dropped: {e}");
+                return;
+            }
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pending.as_mut() {
+            Some(p) => {
+                p.series.extend(output.series);
+                p.sketches.extend(output.sketches);
+            }
+            None => {
+                *pending = Some(output);
+                let this = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(BATCH_TIMEOUT).await;
+                    this.flush().await;
+                });
+            }
+        }
+    }
 
-/// Listens on `endpoint` (`host:port`) in the background. Traces are forwarded to the trace
-/// receiver on `receiver_port`.
-pub fn start(endpoint: String, handle: AggregatorHandle, receiver_port: u16) {
-    let previous = Previous::default();
+    /// Sends the pending batch, if any.
+    pub async fn flush(&self) {
+        let Some(output) = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let (series, sketches) = payloads(output, now_secs());
+        for f in &self.flushers {
+            f.flush_metrics(vec![series.clone()], sketches.clone())
+                .await;
+        }
+    }
+}
+
+/// One batch as Go's serializer exporter sends it: every point as its own series, then its
+/// `datadog.agent.otlp.metrics` and `datadog.otel.gateway.configured` gauges; sketches in one
+/// payload, if any.
+fn payloads(output: Output, now: u64) -> (Series, Vec<SketchPayload>) {
+    let mut series = Series::default();
+    for s in output.series {
+        let kind = match s.kind {
+            Kind::Count => PointType::Count,
+            Kind::Rate => PointType::Rate,
+            Kind::Gauge => PointType::Gauge,
+        };
+        series.extend(Series::point(
+            &s.name,
+            kind,
+            s.value,
+            s.ts,
+            s.tags,
+            OTLP_ORIGIN_PRODUCT,
+        ));
+    }
+    for (name, value) in [
+        ("datadog.agent.otlp.metrics", 1.0),
+        ("datadog.otel.gateway.configured", 0.0),
+    ] {
+        series.extend(Series::agent_gauge(
+            name,
+            value,
+            now,
+            Vec::new(),
+            "System",
+            10,
+        ));
+    }
+    let mut payload = SketchPayload::new();
+    for s in output.sketches {
+        let mut dogsketch = Dogsketch::default();
+        s.sketch.merge_to_dogsketch(&mut dogsketch);
+        dogsketch.set_ts(s.ts);
+        let mut sketch = ProtoSketch::default();
+        sketch.set_metric(s.name);
+        sketch.set_tags(s.tags);
+        sketch.set_dogsketches(vec![dogsketch]);
+        let mut origin = Origin::new();
+        origin.origin_product = OTLP_ORIGIN_PRODUCT;
+        sketch.set_metadata(Metadata {
+            origin: MessageField::some(origin),
+            ..Default::default()
+        });
+        payload.sketches.push(sketch);
+    }
+    let sketches = if payload.sketches.is_empty() {
+        Vec::new()
+    } else {
+        vec![payload]
+    };
+    (series, sketches)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Listens on `endpoint` (`host:port`) for OTLP/HTTP in the background. Traces are forwarded to
+/// the trace receiver on `receiver_port`.
+pub fn start_http(endpoint: String, pipeline: Pipeline, receiver_port: u16) {
     let client = reqwest::Client::new();
     let traces_url = format!("http://127.0.0.1:{receiver_port}/v0.7/traces");
     tokio::spawn(async move {
@@ -117,17 +192,17 @@ pub fn start(endpoint: String, handle: AggregatorHandle, receiver_port: u16) {
         };
         debug!("datadog-init: OTLP HTTP receiver listening on {endpoint}");
         while let Ok((stream, _)) = listener.accept().await {
-            let (handle, previous) = (handle.clone(), previous.clone());
+            let pipeline = pipeline.clone();
             let (client, traces_url) = (client.clone(), traces_url.clone());
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
-                    let (handle, previous) = (handle.clone(), previous.clone());
+                    let pipeline = pipeline.clone();
                     let (client, traces_url) = (client.clone(), traces_url.clone());
                     async move {
                         if req.uri().path() == "/v1/traces" {
                             datadog_trace_agent::otlp::handle(req, client, traces_url).await
                         } else {
-                            serve(req, handle, previous).await
+                            serve_http(req, pipeline).await
                         }
                     }
                 });
@@ -139,19 +214,19 @@ pub fn start(endpoint: String, handle: AggregatorHandle, receiver_port: u16) {
     });
 }
 
-async fn serve(
+async fn serve_http(
     req: Request<Incoming>,
-    handle: AggregatorHandle,
-    previous: Previous,
+    pipeline: Pipeline,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let reply = |status: StatusCode, body: &str| {
+    let reply = |status: StatusCode, content_type: &str, body: &str| {
         Ok(Response::builder()
             .status(status)
+            .header(hyper::header::CONTENT_TYPE, content_type)
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap_or_default())
     };
     if req.method() != Method::POST || req.uri().path() != "/v1/metrics" {
-        return reply(StatusCode::NOT_FOUND, "");
+        return reply(StatusCode::NOT_FOUND, "text/plain", "");
     }
     let json = req
         .headers()
@@ -159,349 +234,208 @@ async fn serve(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
     let Ok(body) = req.collect().await.map(|b| b.to_bytes()) else {
-        return reply(StatusCode::BAD_REQUEST, "");
+        return reply(StatusCode::BAD_REQUEST, "text/plain", "");
     };
     let request = if json {
-        serde_json::from_slice::<Value>(&body)
-            .map_err(|e| e.to_string())
-            .map(|v| from_json(&v))
+        crate::otlp_metrics::from_json(&body)
     } else {
-        ExportRequest::decode(body.as_ref()).map_err(|e| e.to_string())
+        ExportMetricsServiceRequest::decode(body.as_ref()).map_err(|e| e.to_string())
     };
-    let request = match request {
-        Ok(r) => r,
-        Err(e) => return reply(StatusCode::BAD_REQUEST, &e),
-    };
-    let metrics = {
-        let mut previous = previous
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map(&request, &mut previous)
-    };
-    if let Err(e) = handle.insert_batch(metrics) {
-        debug!("datadog-init: OTLP metrics not added: {e}");
+    match request {
+        Ok(r) => pipeline.consume(&r),
+        Err(e) => return reply(StatusCode::BAD_REQUEST, "text/plain", &e),
     }
-    reply(StatusCode::OK, if json { "{}" } else { "" })
+    // Go answers with an empty ExportMetricsServiceResponse.
+    if json {
+        reply(
+            StatusCode::OK,
+            "application/json",
+            r#"{"partialSuccess":{}}"#,
+        )
+    } else {
+        reply(StatusCode::OK, "application/x-protobuf", "")
+    }
 }
 
-/// Maps gauges and sums like opentelemetry-mapping-go: gauges and non-monotonic sums are
-/// gauges, delta monotonic sums are counts, cumulative monotonic sums are counts of the
-/// change since the previous point (the first point and a decrease only set the baseline).
-/// Tags: point attributes, then the instrumentation scope name and version (`n/a` if empty).
-/// Other metric types are dropped.
-fn map(request: &ExportRequest, previous: &mut HashMap<(String, String), f64>) -> Vec<Metric> {
-    let mut out = Vec::new();
-    let scopes = request
-        .resource_metrics
-        .iter()
-        .flat_map(|r| &r.scope_metrics);
-    for scope_metrics in scopes {
-        let scope = scope_metrics.scope.clone().unwrap_or_default();
-        let or_na = |s: &str| {
-            if s.is_empty() {
-                "n/a".to_string()
-            } else {
-                s.to_string()
+/// Listens on `endpoint` for OTLP/gRPC metrics in the background (HTTP/2, uncompressed
+/// messages).
+pub fn start_grpc(endpoint: String, pipeline: Pipeline) {
+    tokio::spawn(async move {
+        let listener = match tokio::net::TcpListener::bind(&endpoint).await {
+            Ok(l) => l,
+            Err(e) => {
+                error!("datadog-init: OTLP gRPC receiver can't listen on {endpoint}: {e}");
+                return;
             }
         };
-        let scope_tags = [
-            format!("instrumentation_scope:{}", or_na(&scope.name)),
-            format!("instrumentation_scope_version:{}", or_na(&scope.version)),
-        ];
-        for m in &scope_metrics.metrics {
-            let (points, is_sum) = match (&m.gauge, &m.sum) {
-                (Some(g), _) => (g, false),
-                (None, Some(s)) => (s, true),
-                (None, None) => {
-                    debug!(
-                        "datadog-init: OTLP metric {} has an unsupported type",
-                        m.name
-                    );
-                    continue;
-                }
-            };
-            for p in &points.data_points {
-                let Some(v) = p.as_double.or(p.as_int.map(|i| i as f64)) else {
-                    continue;
-                };
-                let mut tags: Vec<String> = p.attributes.iter().map(tag).collect();
-                tags.extend(scope_tags.iter().cloned());
-                let tags = tags.join(",");
-                let value = if !is_sum || !points.is_monotonic {
-                    MetricValue::gauge(v)
-                } else if points.aggregation_temporality == DELTA {
-                    MetricValue::count(v)
-                } else {
-                    match previous.insert((m.name.clone(), tags.clone()), v) {
-                        Some(prev) if v >= prev => MetricValue::count(v - prev),
-                        _ => continue,
-                    }
-                };
-                let ts = i64::try_from(p.time_unix_nano / 1_000_000_000)
-                    .ok()
-                    .filter(|t| *t > 0);
-                out.push(Metric::new(
-                    m.name.as_str().into(),
-                    value,
-                    SortedTags::parse(&tags).ok(),
-                    ts,
-                ));
-            }
+        debug!("datadog-init: OTLP gRPC receiver listening on {endpoint}");
+        while let Ok((stream, _)) = listener.accept().await {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let pipeline = pipeline.clone();
+                    async move { serve_grpc(req, pipeline).await }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+}
+
+async fn serve_grpc(
+    req: Request<Incoming>,
+    pipeline: Pipeline,
+) -> Result<Response<Grpc>, Infallible> {
+    // gRPC status codes.
+    const OK: u8 = 0;
+    const INVALID_ARGUMENT: u8 = 3;
+    const UNIMPLEMENTED: u8 = 12;
+    let respond = |status: u8, message: Option<Bytes>| {
+        Ok(Response::builder()
+            .header(hyper::header::CONTENT_TYPE, "application/grpc")
+            .body(Grpc::new(message, status))
+            .unwrap_or_else(|_| Response::new(Grpc::new(None, status))))
+    };
+    if req.uri().path() != GRPC_EXPORT_PATH {
+        return respond(UNIMPLEMENTED, None);
+    }
+    let Ok(body) = req.collect().await.map(|b| b.to_bytes()) else {
+        return respond(INVALID_ARGUMENT, None);
+    };
+    match grpc_message(&body)
+        .and_then(|m| ExportMetricsServiceRequest::decode(m).map_err(|e| e.to_string()))
+    {
+        Ok(r) => {
+            pipeline.consume(&r);
+            // An empty ExportMetricsServiceResponse.
+            respond(OK, Some(Bytes::new()))
+        }
+        Err(e) => {
+            debug!("datadog-init: OTLP gRPC request not read: {e}");
+            respond(INVALID_ARGUMENT, None)
         }
     }
-    out
 }
 
-fn tag(kv: &KeyValue) -> String {
-    let v = kv.value.clone().unwrap_or_default();
-    let value = if let Some(s) = v.string_value {
-        s
-    } else if let Some(b) = v.bool_value {
-        b.to_string()
-    } else if let Some(i) = v.int_value {
-        i.to_string()
-    } else if let Some(d) = v.double_value {
-        d.to_string()
-    } else {
-        String::new()
+/// The message of a unary gRPC request: a compressed flag, a 4-byte length, the message.
+fn grpc_message(body: &[u8]) -> Result<&[u8], String> {
+    let [flag, a, b, c, d, rest @ ..] = body else {
+        return Err("short gRPC frame".into());
     };
-    format!("{}:{value}", kv.key)
+    if *flag != 0 {
+        return Err("compressed gRPC messages are not supported".into());
+    }
+    let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+    rest.get(..len)
+        .ok_or_else(|| "truncated gRPC frame".to_string())
 }
 
-/// OTLP/JSON (lowerCamelCase keys, 64-bit integers as strings) into the protobuf messages.
-fn from_json(v: &Value) -> ExportRequest {
-    let list = |v: &Value, k: &str| {
-        v.get(k)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let text = |v: &Value, k: &str| {
-        v.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    let int = |v: &Value, k: &str| {
-        v.get(k).and_then(|x| {
-            x.as_i64()
-                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
-        })
-    };
-    let points = |p: &Value| Points {
-        data_points: list(p, "dataPoints")
-            .iter()
-            .map(|d| NumberDataPoint {
-                attributes: attributes(&list(d, "attributes")),
-                time_unix_nano: int(d, "timeUnixNano")
-                    .and_then(|t| u64::try_from(t).ok())
-                    .unwrap_or_default(),
-                as_double: d.get("asDouble").and_then(Value::as_f64),
-                as_int: int(d, "asInt"),
-            })
-            .collect(),
-        aggregation_temporality: int(p, "aggregationTemporality")
-            .and_then(|t| i32::try_from(t).ok())
-            .unwrap_or_default(),
-        is_monotonic: p
-            .get("isMonotonic")
-            .and_then(Value::as_bool)
-            .unwrap_or_default(),
-    };
-    ExportRequest {
-        resource_metrics: list(v, "resourceMetrics")
-            .iter()
-            .map(|r| ResourceMetrics {
-                scope_metrics: list(r, "scopeMetrics")
-                    .iter()
-                    .map(|s| ScopeMetrics {
-                        scope: s.get("scope").map(|sc| Scope {
-                            name: text(sc, "name"),
-                            version: text(sc, "version"),
-                        }),
-                        metrics: list(s, "metrics")
-                            .iter()
-                            .map(|m| OtlpMetric {
-                                name: text(m, "name"),
-                                gauge: m.get("gauge").map(points),
-                                sum: m.get("sum").map(points),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            })
-            .collect(),
+/// A unary gRPC response body: the framed message, if any, then the `grpc-status` trailer.
+pub struct Grpc {
+    message: Option<Bytes>,
+    status: Option<u8>,
+}
+
+impl Grpc {
+    fn new(message: Option<Bytes>, status: u8) -> Grpc {
+        let message = message.map(|m| {
+            let mut framed = Vec::with_capacity(m.len() + 5);
+            framed.push(0);
+            framed.extend_from_slice(&(m.len() as u32).to_be_bytes());
+            framed.extend_from_slice(&m);
+            Bytes::from(framed)
+        });
+        Grpc {
+            message,
+            status: Some(status),
+        }
     }
 }
 
-fn attributes(list: &[Value]) -> Vec<KeyValue> {
-    list.iter()
-        .map(|kv| {
-            let v = kv.get("value").cloned().unwrap_or_default();
-            KeyValue {
-                key: kv
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                value: Some(AnyValue {
-                    string_value: v
-                        .get("stringValue")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    bool_value: v.get("boolValue").and_then(Value::as_bool),
-                    int_value: v.get("intValue").and_then(|x| {
-                        x.as_i64()
-                            .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
-                    }),
-                    double_value: v.get("doubleValue").and_then(Value::as_f64),
-                }),
-            }
-        })
-        .collect()
+impl http_body::Body for Grpc {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if let Some(m) = self.message.take() {
+            return Poll::Ready(Some(Ok(Frame::data(m))));
+        }
+        if let Some(status) = self.status.take() {
+            let mut trailers = HeaderMap::new();
+            trailers.insert(
+                "grpc-status",
+                hyper::header::HeaderValue::from(u16::from(status)),
+            );
+            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+        }
+        Poll::Ready(None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::otlp_metrics::{Serie, Sketch};
 
-    fn point(v: f64, attrs: &[(&str, &str)]) -> NumberDataPoint {
-        NumberDataPoint {
-            attributes: attrs
-                .iter()
-                .map(|(k, v)| KeyValue {
-                    key: k.to_string(),
-                    value: Some(AnyValue {
-                        string_value: Some(v.to_string()),
-                        ..Default::default()
-                    }),
-                })
-                .collect(),
-            time_unix_nano: 0,
-            as_double: Some(v),
-            as_int: None,
-        }
-    }
-
-    fn request(metric: OtlpMetric, scope: Option<Scope>) -> ExportRequest {
-        ExportRequest {
-            resource_metrics: vec![ResourceMetrics {
-                scope_metrics: vec![ScopeMetrics {
-                    scope,
-                    metrics: vec![metric],
-                }],
+    #[test]
+    fn payloads_add_go_telemetry_series() {
+        let output = Output {
+            series: vec![Serie {
+                name: "m".into(),
+                kind: Kind::Count,
+                ts: 1_700_000_000,
+                value: 4.0,
+                tags: vec!["z:1".into(), "a:2".into()],
             }],
-        }
+            sketches: vec![Sketch {
+                name: "h".into(),
+                tags: vec!["k:h".into()],
+                ts: 1_700_000_000,
+                sketch: ddsketch::DDSketch::default(),
+            }],
+        };
+        let (series, sketches) = payloads(output, 1_800_000_000);
+        let json = serde_json::to_value(&series).unwrap();
+        let names: Vec<&str> = json["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["metric"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "m",
+                "datadog.agent.otlp.metrics",
+                "datadog.otel.gateway.configured"
+            ]
+        );
+        assert_eq!(json["series"][0]["tags"], serde_json::json!(["z:1", "a:2"]));
+        let s = &sketches[0].sketches[0];
+        assert_eq!(
+            (s.metric.as_str(), s.tags.clone()),
+            ("h", vec!["k:h".to_string()])
+        );
+        assert_eq!(s.metadata.origin.origin_product, OTLP_ORIGIN_PRODUCT);
+        assert_eq!(s.dogsketches[0].ts, 1_700_000_000);
     }
 
     #[test]
-    fn maps_like_go() {
-        let sum = |temporality, monotonic, values: &[f64]| OtlpMetric {
-            name: "m".into(),
-            gauge: None,
-            sum: Some(Points {
-                data_points: values.iter().map(|v| point(*v, &[])).collect(),
-                aggregation_temporality: temporality,
-                is_monotonic: monotonic,
-            }),
-        };
-        let gauge = OtlpMetric {
-            name: "m".into(),
-            gauge: Some(Points {
-                data_points: vec![point(3.0, &[("k", "v")])],
-                ..Default::default()
-            }),
-            sum: None,
-        };
-        // (metric, scope, expected (value, tags) per output)
-        let na = "instrumentation_scope:n/a,instrumentation_scope_version:n/a";
-        let cases: Vec<(OtlpMetric, Option<Scope>, Vec<(MetricValue, String)>)> = vec![
-            (
-                gauge.clone(),
-                None,
-                vec![(MetricValue::gauge(3.0), format!("{na},k:v"))],
-            ),
-            (
-                gauge,
-                Some(Scope {
-                    name: "lib".into(),
-                    version: "1.2".into(),
-                }),
-                vec![(
-                    MetricValue::gauge(3.0),
-                    "instrumentation_scope:lib,instrumentation_scope_version:1.2,k:v".into(),
-                )],
-            ),
-            (
-                sum(1, true, &[2.0, 5.0]),
-                None,
-                vec![
-                    (MetricValue::count(2.0), na.into()),
-                    (MetricValue::count(5.0), na.into()),
-                ],
-            ),
-            (
-                sum(2, true, &[2.0, 5.0, 4.0, 6.0]),
-                None,
-                vec![
-                    (MetricValue::count(3.0), na.into()),
-                    (MetricValue::count(2.0), na.into()),
-                ],
-            ),
-            (
-                sum(2, false, &[2.0]),
-                None,
-                vec![(MetricValue::gauge(2.0), na.into())],
-            ),
-            (
-                OtlpMetric {
-                    name: "h".into(),
-                    gauge: None,
-                    sum: None,
-                },
-                None,
-                vec![],
-            ),
+    fn grpc_frames() {
+        // (body) -> message
+        let cases: [(&[u8], Result<&[u8], ()>); 4] = [
+            (&[0, 0, 0, 0, 2, 7, 8], Ok(&[7, 8])),
+            (&[0, 0, 0, 0, 3, 7, 8], Err(())),
+            (&[1, 0, 0, 0, 0], Err(())),
+            (&[0, 0], Err(())),
         ];
-        for (metric, scope, want) in cases {
-            let name = metric.name.clone();
-            let got: Vec<(String, String)> = map(&request(metric, scope), &mut HashMap::new())
-                .into_iter()
-                .map(|m| {
-                    let tags = m.tags.map(|t| t.to_strings().join(",")).unwrap_or_default();
-                    (format!("{:?}", m.value), tags)
-                })
-                .collect();
-            let want: Vec<(String, String)> = want
-                .into_iter()
-                .map(|(v, t)| (format!("{v:?}"), t))
-                .collect();
-            assert_eq!(got, want, "{name}");
+        for (body, want) in cases {
+            assert_eq!(grpc_message(body).map_err(|_| ()), want, "{body:?}");
         }
-    }
-
-    #[test]
-    fn reads_otlp_json() {
-        let body = r#"{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"metrics":
-            [{"name":"parity.otlp","gauge":{"dataPoints":[{"asDouble":3,"timeUnixNano":"1700000000000000000",
-            "attributes":[{"key":"k","value":{"intValue":"7"}}]}]}},
-             {"name":"s","sum":{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":[{"asInt":"4"}]}}]}]}]}"#;
-        let got = from_json(&serde_json::from_str(body).unwrap());
-        let metrics = &got.resource_metrics[0].scope_metrics[0].metrics;
-        let p = &metrics[0].gauge.as_ref().unwrap().data_points[0];
-        assert_eq!(
-            (p.as_double, p.time_unix_nano),
-            (Some(3.0), 1_700_000_000_000_000_000)
-        );
-        assert_eq!(tag(&p.attributes[0]), "k:7");
-        let s = metrics[1].sum.as_ref().unwrap();
-        assert_eq!(
-            (
-                s.aggregation_temporality,
-                s.is_monotonic,
-                s.data_points[0].as_int
-            ),
-            (1, true, Some(4))
-        );
     }
 }
