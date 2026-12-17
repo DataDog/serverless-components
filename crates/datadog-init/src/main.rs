@@ -33,6 +33,7 @@ fn main() {
     let mode = lifecycle::Mode::from_args(&args);
     // Before the runtime starts any thread, so setting our own env is sound.
     let sidecar = mode == lifecycle::Mode::Sidecar;
+    env::record_start();
     for (k, v) in env::defaults(sidecar, |k| std::env::var_os(k).map(|_| String::new())) {
         // SAFETY: still single-threaded here.
         unsafe { std::env::set_var(k, v) };

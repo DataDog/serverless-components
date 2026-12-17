@@ -28,6 +28,25 @@ pub fn defaults(sidecar: bool, get: impl Fn(&str) -> Option<String>) -> Vec<(Str
         .collect()
 }
 
+/// The environment as it was when datadog-init started, before `defaults`. Go's agent config
+/// reads the env once, at package init, so config-backed settings never see the mode defaults;
+/// code that reads the env later (e.g. `DD_LOGS_ENABLED`) does. Seen on Go 1.13.0: a sidecar's
+/// DogStatsD still listens on localhost only.
+static AT_START: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+    std::sync::OnceLock::new();
+
+/// Records the env for `at_start`. Call before setting `defaults`.
+pub fn record_start() {
+    let vars = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    let _ = AT_START.set(vars.collect());
+}
+
+/// A variable as Go's agent config sees it: from the start env, empty meaning unset.
+pub fn at_start(key: &str) -> Option<String> {
+    AT_START.get()?.get(key).filter(|v| !v.is_empty()).cloned()
+}
+
 /// The tracer env for the child. The first of `/dd_tracer/{node,java,dotnet,python}/` that
 /// `exists` picks the tracer. Node, Java and Python append to the current value (an empty one
 /// counts as unset); .NET never overwrites a set var. Go: `autoInstrumentTracer`.

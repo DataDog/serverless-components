@@ -99,7 +99,8 @@ impl Metrics {
 
         let config = DogStatsDConfig {
             host: bind_host(
-                parse_bool(get("DD_DOGSTATSD_NON_LOCAL_TRAFFIC").as_deref()),
+                // Go's config never sees the sidecar's default for this one (env::at_start).
+                parse_bool(crate::env::at_start("DD_DOGSTATSD_NON_LOCAL_TRAFFIC").as_deref()),
                 get("DD_BIND_HOST").as_deref(),
             ),
             port: parse_port(get("DD_DOGSTATSD_PORT").as_deref()),
