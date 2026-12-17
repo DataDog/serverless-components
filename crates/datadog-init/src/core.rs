@@ -285,7 +285,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = listener.local_addr().unwrap().port();
         assert!(wait_for_listener(bound, Duration::from_secs(1)).await);
-        drop(listener);
-        assert!(!wait_for_listener(bound, Duration::from_millis(50)).await);
+        // Port 1 (tcpmux) has no listener; a just-freed port could be reused by a parallel test.
+        assert!(!wait_for_listener(1, Duration::from_millis(50)).await);
     }
 }
