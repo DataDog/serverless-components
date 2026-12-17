@@ -67,6 +67,15 @@ fn span_derived_primary_tags(raw: Option<&str>) -> Vec<String> {
     })
 }
 
+/// Go's `apm_config.enabled`: true when `DD_APM_ENABLED` is unset or empty, otherwise
+/// whether it parses as a Go bool (an unparsable value turns APM off).
+pub fn apm_enabled(raw: Option<&str>) -> bool {
+    match raw {
+        None | Some("") => true,
+        v => crate::metrics::parse_bool(v),
+    }
+}
+
 pub struct Agent {
     trace_flusher: Arc<ServerlessTraceFlusher>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -198,6 +207,22 @@ mod tests {
                 "{}",
                 c.name
             );
+        }
+    }
+
+    #[test]
+    fn apm_enabled_cases() {
+        let cases = [
+            (None, true),
+            (Some(""), true),
+            (Some("true"), true),
+            (Some("1"), true),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(apm_enabled(raw), want, "{raw:?}");
         }
     }
 }

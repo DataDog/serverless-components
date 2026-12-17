@@ -15,7 +15,7 @@ mod metrics;
 mod tags;
 mod workload;
 
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -47,9 +47,14 @@ async fn main() {
         );
         (None, None, None)
     } else {
-        let agent = core::Agent::start(&workload, span_modifier, tags::function_tags(env), env)
-            .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
-            .ok();
+        let agent = if core::apm_enabled(env("DD_APM_ENABLED").as_deref()) {
+            core::Agent::start(&workload, span_modifier, tags::function_tags(env), env)
+                .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
+                .ok()
+        } else {
+            info!("Trace agent is disabled");
+            None
+        };
         let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);
         let metrics = metrics::Metrics::start(api_key, workload.metric_names(), &metric_tags, env)
             .await
