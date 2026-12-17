@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use dogstatsd::{
-    aggregator::AggregatorService,
+    aggregator::{AggregatorHandle, AggregatorService},
     api_key::ApiKeyFactory,
     constants::CONTEXTS,
     datadog::{
@@ -34,6 +34,7 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Metrics {
     flusher: Flusher,
+    heartbeat: Heartbeat,
 }
 
 impl Metrics {
@@ -49,11 +50,19 @@ impl Metrics {
         if let Some(proxy) = get("DD_PROXY_HTTPS").filter(|p| !p.is_empty()) {
             client = client.proxy(reqwest::Proxy::https(proxy)?);
         }
+        let client = client.build()?;
+        let intake = intake_url_prefix(&get)?;
+        let heartbeat = Heartbeat {
+            handle: handle.clone(),
+            client: client.clone(),
+            url: format!("{intake}/api/v1/check_run"),
+            api_key: api_key.to_string(),
+        };
         let flusher = Flusher::new(FlusherConfig {
             api_key_factory: Arc::new(ApiKeyFactory::new(api_key)),
             aggregator_handle: handle.clone(),
-            metrics_intake_url_prefix: intake_url_prefix(&get)?,
-            client: client.build()?,
+            metrics_intake_url_prefix: intake,
+            client,
             retry_strategy: RetryStrategy::LinearBackoff(3, 1),
             compression_level: None,
             series_format: SeriesFormat::Protobuf,
@@ -82,24 +91,77 @@ impl Metrics {
         tokio::spawn(listener.spin());
 
         let periodic = flusher.clone();
+        let beat = heartbeat.clone();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(FLUSH_INTERVAL);
             ticks.tick().await;
             loop {
                 ticks.tick().await;
-                periodic.flush_closed_buckets().await;
+                beat.add_running();
+                tokio::join!(periodic.flush_closed_buckets(), beat.send_up());
             }
         });
-        Ok(Metrics { flusher })
+        Ok(Metrics { flusher, heartbeat })
     }
 
     /// Sends every metric, including the current bucket.
     pub async fn flush(&self) {
-        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, self.flusher.flush())
+        self.heartbeat.add_running();
+        let both = async { tokio::join!(self.flusher.flush(), self.heartbeat.send_up()) };
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, both)
             .await
             .is_err()
         {
             error!("datadog-init: metrics flush timed out");
+        }
+    }
+}
+
+/// Go's aggregator adds gauge `datadog.agent.running` (tag `version:`) and service check
+/// `datadog.agent.up` (no tags, no host) to every flush.
+#[derive(Clone)]
+struct Heartbeat {
+    handle: AggregatorHandle,
+    client: reqwest::Client,
+    url: String,
+    api_key: String,
+}
+
+impl Heartbeat {
+    /// The gauge goes through the aggregator, so it is sent with its 10 s bucket.
+    fn add_running(&self) {
+        let line = concat!(
+            "datadog.agent.running:1|g|#version:",
+            env!("CARGO_PKG_VERSION")
+        );
+        match dogstatsd::metric::parse(line) {
+            Ok(m) => {
+                if let Err(e) = self.handle.insert_batch(vec![m]) {
+                    debug!("datadog-init: datadog.agent.running not added: {e}");
+                }
+            }
+            Err(e) => debug!("datadog-init: datadog.agent.running not parsed: {e}"),
+        }
+    }
+
+    async fn send_up(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let body = format!(
+            r#"[{{"check":"datadog.agent.up","host_name":"","timestamp":{now},"status":0,"message":"","tags":null}}]"#
+        );
+        let sent = self
+            .client
+            .post(&self.url)
+            .header("DD-API-KEY", &self.api_key)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await;
+        if let Err(e) = sent {
+            debug!("datadog-init: datadog.agent.up not sent: {e}");
         }
     }
 }
