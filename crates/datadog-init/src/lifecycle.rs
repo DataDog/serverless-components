@@ -117,8 +117,13 @@ async fn run_child(
         None => return Err(RunError::BlankCommand),
     };
     // Like Go: env and stdout/stderr are inherited, stdin is not connected.
+    let tracer_env = crate::env::tracer_env(
+        |p| std::path::Path::new(p).exists(),
+        |k| std::env::var(k).ok(),
+    );
     let mut child = Command::new(&program)
         .args(&rest)
+        .envs(tracer_env)
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| RunError::Start(program, e))?;
