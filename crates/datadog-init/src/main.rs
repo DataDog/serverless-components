@@ -5,9 +5,13 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
 
+#[cfg(test)]
+mod cases;
 mod core;
+mod enhanced;
 mod lifecycle;
 mod metrics;
+mod tags;
 mod workload;
 
 use tracing::{error, warn};
@@ -19,8 +23,21 @@ async fn main() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let workload = workload::Workload::detect(|k| std::env::var(k).ok());
+    let env = |k: &str| std::env::var(k).ok();
+    let workload = workload::Workload::detect(env);
+    if let Some(msg) = workload.unsupported_arch_message(std::env::consts::ARCH) {
+        error!("{msg}");
+    }
+    // Go exits with log.Fatalf, whose message never reaches the output.
+    if workload.init_fails(env) {
+        std::process::exit(1);
+    }
 
+    // Go runs as a sidecar when it gets no arguments.
+    let span_modifier = datadog_trace_agent::trace_processor::SpanModifier {
+        origin: tags::origin(&workload).to_string(),
+        tags: tags::trace_tags(&workload, args.is_empty(), env),
+    };
     let api_key = std::env::var("DD_API_KEY").unwrap_or_default();
     let api_key = api_key.trim();
     let (agent, metrics) = if api_key.is_empty() {
@@ -29,10 +46,11 @@ async fn main() {
         );
         (None, None)
     } else {
-        let agent = core::Agent::start(&workload)
+        let agent = core::Agent::start(&workload, span_modifier)
             .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
             .ok();
-        let metrics = metrics::Metrics::start(api_key, |k| std::env::var(k).ok())
+        let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);
+        let metrics = metrics::Metrics::start(api_key, workload.metric_names(), &metric_tags, env)
             .await
             .inspect_err(|e| error!("datadog-init: DogStatsD not started: {e}"))
             .ok();
@@ -45,7 +63,7 @@ async fn main() {
         agent.flush().await;
     }
     if let Some(metrics) = metrics {
-        metrics.flush().await;
+        metrics.shutdown().await;
     }
     std::process::exit(code);
 }

@@ -516,6 +516,8 @@ dependencies = [
  "libc",
  "libdd-trace-utils",
  "reqwest",
+ "serde",
+ "serde_yaml",
  "tokio",
  "tokio-util",
  "tracing",

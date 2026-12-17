@@ -182,6 +182,8 @@ pub struct Config {
     pub error_sampler: ErrorSamplerConfig,
     /// Opt-in eligibility for tracer-dropped errors, independent of sampler enablement.
     pub error_rare_sample_tracer_drop: bool,
+    /// Set by datadog-init; `None` keeps the `env_type` origin tags.
+    pub span_modifier: Option<crate::trace_processor::SpanModifier>,
 }
 
 impl Config {
@@ -375,6 +377,7 @@ impl Config {
             error_sampler: parse_error_sampler_config(env::var("DD_APM_ERROR_TPS").ok().as_deref()),
             error_rare_sample_tracer_drop: env::var("DD_APM_FEATURES")
                 .is_ok_and(|raw| error_rare_sample_tracer_drop_enabled(&raw)),
+            span_modifier: None,
         })
     }
 }
@@ -1146,6 +1149,7 @@ pub mod test_helpers {
             experimental_features_enabled: false,
             additional_metric_tags: vec![],
             additional_metric_tags_cardinality_limit: None,
+            span_modifier: None,
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
