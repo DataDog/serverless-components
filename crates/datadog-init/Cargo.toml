@@ -9,6 +9,8 @@ description = "Rust port of serverless-init: runs the user's app and the Datadog
 datadog-fips = { path = "../datadog-fips", default-features = true }
 dogstatsd = { path = "../dogstatsd" }
 reqwest = { version = "0.12.4", default-features = false }
+serde_json = "1.0"
+uuid = { version = "1", default-features = false, features = ["v4"] }
 tokio-util = { version = "0.7", default-features = false }
 datadog-trace-agent = { path = "../datadog-trace-agent" }
 libc = "0.2"

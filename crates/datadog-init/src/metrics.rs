@@ -150,7 +150,7 @@ impl Metrics {
 }
 
 /// `DD_DD_URL` (or `DD_URL`) beats `DD_SITE`.
-fn intake_url_prefix(
+pub(crate) fn intake_url_prefix(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<MetricsIntakeUrlPrefix, Box<dyn std::error::Error>> {
     let non_empty = |k: &str| get(k).filter(|v| !v.is_empty());
@@ -181,7 +181,7 @@ fn parse_port(value: Option<&str>) -> u16 {
 }
 
 /// Go's `strconv.ParseBool`; anything else is false.
-fn parse_bool(value: Option<&str>) -> bool {
+pub(crate) fn parse_bool(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "t" | "T" | "true" | "TRUE" | "True"))
 }
 

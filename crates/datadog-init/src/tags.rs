@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::workload::Workload;
 
 /// The build's version, like Go's `currentExtensionVersion`, which defaults to `xxx`.
-const VERSION: &str = match option_env!("DATADOG_INIT_VERSION") {
+pub(crate) const VERSION: &str = match option_env!("DATADOG_INIT_VERSION") {
     Some(v) => v,
     None => "xxx",
 };

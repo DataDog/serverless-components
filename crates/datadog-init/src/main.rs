@@ -10,6 +10,7 @@ mod cases;
 mod core;
 mod enhanced;
 mod lifecycle;
+mod metadata;
 mod metrics;
 mod tags;
 mod workload;
@@ -40,11 +41,11 @@ async fn main() {
     };
     let api_key = std::env::var("DD_API_KEY").unwrap_or_default();
     let api_key = api_key.trim();
-    let (agent, metrics) = if api_key.is_empty() {
+    let (agent, metrics, metadata) = if api_key.is_empty() {
         warn!(
             "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
         );
-        (None, None)
+        (None, None, None)
     } else {
         let agent = core::Agent::start(&workload, span_modifier)
             .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
@@ -54,7 +55,9 @@ async fn main() {
             .await
             .inspect_err(|e| error!("datadog-init: DogStatsD not started: {e}"))
             .ok();
-        (agent, metrics)
+        let tags = tags::trace_tags(&workload, args.is_empty(), env);
+        let metadata = metadata::start(api_key, &workload, &tags, &args, env);
+        (agent, metrics, metadata)
     };
 
     let signals = lifecycle::listen_for_signals();
@@ -64,6 +67,10 @@ async fn main() {
     }
     if let Some(metrics) = metrics {
         metrics.shutdown().await;
+    }
+    // Go's metadata stop hook gets a 250 ms grace.
+    if let Some(metadata) = metadata {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), metadata).await;
     }
     std::process::exit(code);
 }
