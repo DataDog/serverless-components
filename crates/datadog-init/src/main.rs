@@ -17,6 +17,7 @@ mod health;
 mod job;
 mod lifecycle;
 mod logs;
+mod logs_intake;
 mod metadata;
 mod metrics;
 mod multiline;

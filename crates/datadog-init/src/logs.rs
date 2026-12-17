@@ -4,20 +4,22 @@
 //! The logs pipeline, like Go serverless-init's logs agent: the app's stdout/stderr (copied by
 //! the lifecycle into a bounded capture channel) and tailed files become Datadog log records,
 //! filtered by the processing rules, batched by the shared `datadog-logs-agent` aggregator and
-//! sent every 5 s and once more at exit.
+//! sent every `batch_wait`, when a batch is full, and once more at exit.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use datadog_logs_agent::{
-    AggregatorHandle, AggregatorService, Destination, IntakeEntry, LogFlusher, LogFlusherConfig,
+    AggregatorHandle, AggregatorService, CompressionKind, Destination, IntakeEntry, IntakeFormat,
+    LogFlusher, LogFlusherConfig,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
+use crate::logs_intake;
 use crate::rules::Rules;
 use crate::tags;
 use crate::tailer;
@@ -25,12 +27,12 @@ use crate::workload::Workload;
 
 /// Go's capture channel size: lines beyond it are dropped.
 pub const CAPTURE_CAPACITY: usize = 10_000;
-/// Go's `batch_wait`.
-const BATCH_WAIT: Duration = Duration::from_secs(5);
 /// Go's `logsFlushTimeout`: the exit flush gives up after this.
 const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Go's default `logs_config.zstd_compression_level`.
-const ZSTD_LEVEL: i32 = 1;
+/// Go's `batch_max_size`: a batch this full is sent at once.
+const BATCH_MAX_SIZE: usize = 1_000;
+/// Go's `batch_max_content_size`.
+const BATCH_MAX_CONTENT_SIZE: usize = 5_000_000;
 const MULTI_LINE_WARNING: &str =
     "multi_line processing rules are not supported as global processing rules.";
 
@@ -93,37 +95,6 @@ fn stdout_service(get: &impl Fn(&str) -> Option<String>) -> String {
         .map_or_else(|| "agent".to_string(), |v| v.to_lowercase())
 }
 
-/// The intake URL from the Agent's `logs_config.logs_dd_url` (Go's `parseAddressWithScheme`
-/// and `buildURL`): `http(s)://host[:port][/prefix]`, or `host:port` over HTTPS (HTTP when
-/// `logs_config.logs_no_ssl` is true). The legacy
-/// paths `/v1/input` and `/api/v2/logs` count as no prefix. `None` when unset.
-fn custom_intake_url(logs_dd_url: Option<&str>, no_ssl: bool) -> Result<Option<String>, String> {
-    let Some(raw) = logs_dd_url else {
-        return Ok(None);
-    };
-    let (scheme, rest) = if let Some(rest) = raw.strip_prefix("https://") {
-        ("https", rest)
-    } else if let Some(rest) = raw.strip_prefix("http://") {
-        ("http", rest)
-    } else {
-        let Some((host, port)) = raw
-            .rsplit_once(':')
-            .filter(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
-        else {
-            return Err(format!("could not parse {raw}: missing port in address"));
-        };
-        let scheme = if no_ssl { "http" } else { "https" };
-        return Ok(Some(format!("{scheme}://{host}:{port}/api/v2/logs")));
-    };
-    let (host, path) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
-    let path = if path == "/v1/input" || path == "/api/v2/logs" {
-        ""
-    } else {
-        path
-    };
-    Ok(Some(format!("{scheme}://{host}{path}/api/v2/logs")))
-}
-
 /// Turns raw logs into records and queues them in the aggregator.
 pub struct Shaper {
     source: String,
@@ -135,6 +106,9 @@ pub struct Shaper {
     tags_cache: OnceLock<String>,
     rules: Rules,
     aggregator: AggregatorHandle,
+    /// Logs and bytes queued since the last flush, to send a full batch at once.
+    pending: Mutex<(usize, usize)>,
+    full: Arc<Notify>,
 }
 
 impl Shaper {
@@ -172,9 +146,40 @@ impl Shaper {
             status: Some(status.to_string()),
             ..IntakeEntry::from_message(message, timestamp)
         };
+        let size = serde_json::to_vec(&entry).map_or(0, |v| v.len());
         if let Err(e) = self.aggregator.insert_batch(vec![entry]) {
             debug!("datadog-init: log not queued: {e}");
+            return;
         }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.0 += 1;
+        pending.1 += size;
+        if pending.0 >= BATCH_MAX_SIZE || pending.1 >= BATCH_MAX_CONTENT_SIZE {
+            *pending = (0, 0);
+            self.full.notify_one();
+        }
+    }
+
+    fn reset_pending(&self) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+    }
+}
+
+/// Go serverless-init's request format: no `DD-PROTOCOL` (`DefaultIntakeProtocol`), the
+/// `serverless` origin and agent version headers, `identity` for uncompressed batches and the
+/// timestamp headers.
+fn go_format(kind: CompressionKind) -> IntakeFormat {
+    let version = env!("CARGO_PKG_VERSION");
+    IntakeFormat {
+        compression_kind: kind,
+        protocol: None,
+        headers: vec![
+            ("User-Agent".to_string(), format!("datadog-agent/{version}")),
+            ("DD-EVP-ORIGIN".to_string(), "serverless".to_string()),
+            ("DD-EVP-ORIGIN-VERSION".to_string(), version.to_string()),
+        ],
+        identity_encoding: true,
+        timestamp_headers: true,
     }
 }
 
@@ -212,20 +217,19 @@ impl Logs {
             warn!("{MULTI_LINE_WARNING}");
         }
 
-        let mut config = LogFlusherConfig::from_env();
-        config.api_key = api_key.to_string();
-        config.compression_level = get("DD_LOGS_CONFIG_ZSTD_COMPRESSION_LEVEL")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(ZSTD_LEVEL);
-        if !matches!(
-            config.mode,
-            Destination::ObservabilityPipelinesWorker { .. }
-        ) && let Some(url) = custom_intake_url(
-            get("DD_LOGS_CONFIG_LOGS_DD_URL").as_deref(),
-            crate::metrics::parse_bool(get("DD_LOGS_CONFIG_LOGS_NO_SSL").as_deref()),
-        )? {
-            config.mode = Destination::DatadogUrl { url };
-        }
+        let intake = logs_intake::intake(api_key, &get)?;
+        let config = LogFlusherConfig {
+            api_key: api_key.to_string(),
+            mode: Destination::DatadogUrl {
+                url: intake.main_url,
+            },
+            additional_endpoints: intake.additional,
+            use_compression: intake.use_compression,
+            compression_level: intake.level,
+            format: go_format(intake.kind),
+            ..LogFlusherConfig::from_env()
+        };
+        let full = Arc::new(Notify::new());
         let client = crate::proxy::apply(create_reqwest_client_builder()?, &get)?;
         let (service, aggregator) = AggregatorService::new();
         tokio::spawn(service.run());
@@ -244,6 +248,8 @@ impl Logs {
             tags_cache: OnceLock::new(),
             rules,
             aggregator,
+            pending: Mutex::new((0, 0)),
+            full: Arc::clone(&full),
         });
 
         let (capture, consumer) = if capture_enabled(get("DD_LOGS_ENABLED").as_deref()) {
@@ -268,13 +274,20 @@ impl Logs {
             tailer::start(&pattern, tailer::scan_period(&get), Arc::clone(&shaper));
         }
 
+        // Go's batch strategy: send every `batch_wait` on a fixed ticker, and as soon as a
+        // batch is full.
         let periodic = flusher.clone();
+        let pending_shaper = Arc::clone(&shaper);
         tokio::spawn(async move {
             let mut retries = Vec::new();
-            let mut tick = tokio::time::interval(BATCH_WAIT);
+            let mut tick = tokio::time::interval(intake.batch_wait);
             tick.tick().await;
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    () = full.notified() => {}
+                }
+                pending_shaper.reset_pending();
                 retries = periodic.flush(std::mem::take(&mut retries)).await;
             }
         });
@@ -452,55 +465,6 @@ mod tests {
             (None, false),
         ] {
             assert_eq!(capture_enabled(v), want, "{v:?}");
-        }
-    }
-
-    #[test]
-    fn custom_intake_url_like_go() {
-        let cases = [
-            (None, false, Ok(None)),
-            (
-                Some("http://fakeintake:80"),
-                false,
-                Ok(Some("http://fakeintake:80/api/v2/logs")),
-            ),
-            (
-                Some("https://proxy.example/prefix"),
-                false,
-                Ok(Some("https://proxy.example/prefix/api/v2/logs")),
-            ),
-            (
-                Some("https://proxy.example/api/v2/logs"),
-                false,
-                Ok(Some("https://proxy.example/api/v2/logs")),
-            ),
-            (
-                Some("http://proxy.example/v1/input"),
-                false,
-                Ok(Some("http://proxy.example/api/v2/logs")),
-            ),
-            (
-                Some("intake.example:443"),
-                false,
-                Ok(Some("https://intake.example:443/api/v2/logs")),
-            ),
-            (
-                Some("fakeintake:80"),
-                true,
-                Ok(Some("http://fakeintake:80/api/v2/logs")),
-            ),
-            (
-                Some("intake.example"),
-                false,
-                Err("could not parse intake.example: missing port in address".to_string()),
-            ),
-        ];
-        for (raw, no_ssl, want) in cases {
-            assert_eq!(
-                custom_intake_url(raw, no_ssl),
-                want.map(|u| u.map(str::to_string)),
-                "{raw:?}"
-            );
         }
     }
 
