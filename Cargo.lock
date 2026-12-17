@@ -503,6 +503,8 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-webpki",
+ "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
