@@ -513,6 +513,8 @@ dependencies = [
  "datadog-trace-agent",
  "libc",
  "libdd-trace-utils",
+ "serde",
+ "serde_yaml",
  "tokio",
  "tracing",
  "tracing-subscriber",

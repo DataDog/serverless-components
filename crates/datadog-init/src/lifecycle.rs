@@ -5,7 +5,7 @@
 //! exit code.
 
 use std::os::unix::process::ExitStatusExt;
-use std::process::ExitStatus;
+use std::process::{ExitStatus, Stdio};
 
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
@@ -50,10 +50,25 @@ pub async fn run_in_process(args: &[String], signals: mpsc::UnboundedReceiver<i3
     exit_code(&result)
 }
 
+/// Splits datadog-init's arguments into the program and its args, like Go's
+/// `buildCommandParam`: one argument is split on whitespace (no shell, no quotes); several are
+/// used as given. `None` when there is nothing to run: no arguments, or one blank argument
+/// (where Go panics). The program is looked up on `PATH` when it is spawned.
+pub fn split_args(args: &[String]) -> Option<(String, Vec<String>)> {
+    let fields: Vec<String> = match args {
+        [one] => one.split_whitespace().map(String::from).collect(),
+        _ => args.to_vec(),
+    };
+    let (program, rest) = fields.split_first()?;
+    Some((program.clone(), rest.to_vec()))
+}
+
 /// Why the child did not exit cleanly with code 0. The text follows Go's `exec` errors.
 #[derive(Debug)]
 pub enum RunError {
     NoCommand,
+    /// One blank argument: Go panics with an index out of range and exits 2.
+    BlankCommand,
     Start(String, std::io::Error),
     Wait(std::io::Error),
     Exited(ExitStatus),
@@ -63,6 +78,12 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::NoCommand => write!(f, "no command to run"),
+            RunError::BlankCommand => {
+                write!(
+                    f,
+                    "panic: runtime error: index out of range [0] with length 0"
+                )
+            }
             RunError::Start(program, e) => write!(f, "fork/exec {program}: {e}"),
             RunError::Wait(e) => write!(f, "wait: {e}"),
             RunError::Exited(status) => write!(f, "{status}"),
@@ -71,7 +92,8 @@ impl std::fmt::Display for RunError {
 }
 
 /// Go's `exitcode.From`: the child's code; -1 for a signal death, which `os.Exit(-1)` turns
-/// into 255 (not 128+N); 1 when there is no exit status at all.
+/// into 255 (not 128+N); 2 for a blank command (Go's panic exit code); 1 when there is no
+/// exit status at all.
 pub fn exit_code(result: &Result<(), RunError>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -80,6 +102,7 @@ pub fn exit_code(result: &Result<(), RunError>) -> i32 {
             None if status.signal().is_some() => 255,
             None => 1,
         },
+        Err(RunError::BlankCommand) => 2,
         Err(_) => 1,
     }
 }
@@ -88,11 +111,17 @@ async fn run_child(
     args: &[String],
     mut signals: mpsc::UnboundedReceiver<i32>,
 ) -> Result<(), RunError> {
-    let (program, rest) = args.split_first().ok_or(RunError::NoCommand)?;
-    let mut child = Command::new(program)
-        .args(rest)
+    let (program, rest) = match split_args(args) {
+        Some(split) => split,
+        None if args.is_empty() => return Err(RunError::NoCommand),
+        None => return Err(RunError::BlankCommand),
+    };
+    // Like Go: env and stdout/stderr are inherited, stdin is not connected.
+    let mut child = Command::new(&program)
+        .args(&rest)
+        .stdin(Stdio::null())
         .spawn()
-        .map_err(|e| RunError::Start(program.clone(), e))?;
+        .map_err(|e| RunError::Start(program, e))?;
     loop {
         tokio::select! {
             status = child.wait() => {
@@ -137,16 +166,67 @@ mod tests {
             ),
             ("wait failure", Err(RunError::Wait(io_err())), 1),
             ("no command", Err(RunError::NoCommand), 1),
+            (
+                "blank command is Go's panic",
+                Err(RunError::BlankCommand),
+                2,
+            ),
         ];
         for (name, result, want) in cases {
             assert_eq!(exit_code(&result), want, "{name}");
         }
     }
 
+    /// Runs the shared cases in `$PARITY_CASES_DIR/lifecycle.command-args.yaml`; skips when the
+    /// variable is unset.
+    #[test]
+    fn split_args_matches_go_cases() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            cases: Vec<Case>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            input: Input,
+            expected: Expected,
+        }
+        #[derive(serde::Deserialize)]
+        struct Input {
+            args: Vec<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Expected {
+            program: Option<String>,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            panic: bool,
+        }
+        let Ok(dir) = std::env::var("PARITY_CASES_DIR") else {
+            eprintln!("PARITY_CASES_DIR unset, skipping shared cases");
+            return;
+        };
+        let path = std::path::Path::new(&dir).join("lifecycle.command-args.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: File = serde_yaml::from_str(&text).unwrap();
+        assert!(!file.cases.is_empty());
+        for case in file.cases {
+            let want = if case.expected.panic {
+                None
+            } else {
+                Some((case.expected.program.unwrap(), case.expected.args))
+            };
+            assert_eq!(split_args(&case.input.args), want, "{}", case.name);
+        }
+    }
+
     #[tokio::test]
     async fn returns_child_exit_code() {
-        let cases: [(&[&str], i32); 5] = [
+        let cases: [(&[&str], i32); 7] = [
             (&["sh", "-c", "exit 0"], 0),
+            (&["sh -c exit"], 0),
+            (&["  "], 2),
             (&["sh", "-c", "exit 3"], 3),
             (&["sh", "-c", "kill -KILL $$"], 255),
             (&["/does/not/exist"], 1),
