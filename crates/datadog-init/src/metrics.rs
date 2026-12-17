@@ -4,6 +4,7 @@
 //! DogStatsD: a UDP listener, the aggregator, and a flusher that sends closed 10 s buckets every
 //! 3 s and everything on exit, uncompressed, in the Go Agent's payload format.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,21 +46,17 @@ pub struct Metrics {
 impl Metrics {
     /// Starts DogStatsD and the periodic flush in the background.
     /// DogStatsD metrics get the agent's DogStatsD tags; the agent's own metrics (when
-    /// `DD_ENHANCED_METRICS` allows) go through a second aggregator with no tags of its own.
+    /// `DD_ENHANCED_METRICS_ENABLED` allows) go through a second aggregator with no tags of its own.
     pub async fn start(
         api_key: &str,
         names: MetricNames,
         tags: &MetricTags,
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Metrics, Box<dyn std::error::Error>> {
-        let dogstatsd_tags = SortedTags::parse(
-            &tags
-                .dogstatsd
-                .iter()
-                .map(|(k, v)| format!("{k}:{v}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        )
+        let dogstatsd_tags = SortedTags::parse(&dogstatsd_tags(
+            get("DD_DOGSTATSD_TAGS").as_deref(),
+            &tags.dogstatsd,
+        ))
         .unwrap_or(EMPTY_TAGS);
         let (service, handle) = AggregatorService::new(dogstatsd_tags, CONTEXTS)?;
         tokio::spawn(service.run());
@@ -91,7 +88,7 @@ impl Metrics {
             url: format!("{intake}/api/v1/check_run"),
             api_key: api_key.to_string(),
         };
-        let enhanced = enhanced::enabled(get("DD_ENHANCED_METRICS").as_deref())
+        let enhanced = enhanced::enabled(get("DD_ENHANCED_METRICS_ENABLED").as_deref())
             .then(|| Enhanced::start(own, names, tags));
 
         let config = DogStatsDConfig {
@@ -212,6 +209,18 @@ impl Heartbeat {
             debug!("datadog-init: datadog.agent.up not sent: {e}");
         }
     }
+}
+
+/// Go's DogStatsD extra tags: `DD_DOGSTATSD_TAGS` (space-separated, as given) plus the agent's
+/// DogStatsD tag set, comma-joined.
+fn dogstatsd_tags(user: Option<&str>, agent: &HashMap<String, String>) -> String {
+    let mut all: Vec<String> = user
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    all.extend(agent.iter().map(|(k, v)| format!("{k}:{v}")));
+    all.join(",")
 }
 
 /// `DD_DD_URL` (or `DD_URL`) beats `DD_SITE`.
@@ -355,6 +364,19 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             };
             assert_eq!(metric_names(&get).apply(name).as_deref(), want, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn dogstatsd_tags_add_user_tags() {
+        let agent = HashMap::from([("env".to_string(), "prod".to_string())]);
+        let cases = [
+            (None, "env:prod"),
+            (Some(""), "env:prod"),
+            (Some("dsd:tag  Team:A"), "dsd:tag,Team:A,env:prod"),
+        ];
+        for (user, want) in cases {
+            assert_eq!(dogstatsd_tags(user, &agent), want, "{user:?}");
         }
     }
 

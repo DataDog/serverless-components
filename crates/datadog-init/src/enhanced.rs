@@ -94,7 +94,7 @@ fn sorted_tags(tags: &HashMap<String, String>) -> Option<SortedTags> {
         .ok()
 }
 
-/// Go reads `DD_ENHANCED_METRICS` with `strconv.ParseBool`: on by default, and off for any value
+/// Go reads `DD_ENHANCED_METRICS_ENABLED` (setting `enhanced_metrics`) as a bool: on by default, and off for any value
 /// it can't parse. An empty value counts as unset.
 pub fn enabled(value: Option<&str>) -> bool {
     match value {
