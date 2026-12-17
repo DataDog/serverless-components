@@ -19,6 +19,33 @@ use tracing::error;
 
 use crate::workload::Workload;
 
+/// The trace-agent version Go serverless-init 1.13.0 reports in /info.
+const GO_TRACE_AGENT_VERSION: &str = "7.86.1";
+
+/// Go's `serverlessProfileTags`, the span tags profiles also get. `replicate_name` is Go's
+/// typo for `replica_name`, so the replica name never reaches profiles.
+const PROFILE_TAG_KEYS: [&str; 12] = [
+    "subscription_id",
+    "resource_group",
+    "resource_id",
+    "replicate_name",
+    "aca.subscription.id",
+    "aca.resource.group",
+    "aca.resource.id",
+    "aca.replica.name",
+    "aas.subscription.id",
+    "aas.resource.group",
+    "aas.resource.id",
+    "_dd.origin",
+];
+
+fn profile_tags(tags: &std::collections::HashMap<String, String>) -> Vec<(String, String)> {
+    PROFILE_TAG_KEYS
+        .iter()
+        .filter_map(|k| tags.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
 /// Lets traces received just before exit reach the aggregator.
 const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
 
@@ -36,7 +63,11 @@ impl Agent {
         // libdd-trace-utils has no Container Apps type yet. AzureSpringApp is the
         // closest: no cloud metadata call and no function tags.
         let mut config = Config::new_for_env(workload.app_name(), EnvironmentType::AzureSpringApp)?;
+        config.profiling_extra_tags = Some(profile_tags(&span_modifier.tags));
         config.span_modifier = Some(span_modifier);
+        // Go serverless-init 1.13.0's /info: trace-agent version 7.86.1, P0s may be dropped.
+        config.info_version = Some(GO_TRACE_AGENT_VERSION.to_string());
+        config.client_drop_p0s = Some(true);
         let config = Arc::new(config);
 
         let trace_flusher = Arc::new(ServerlessTraceFlusher::new(
@@ -71,5 +102,25 @@ impl Agent {
     pub async fn flush(&self) {
         tokio::time::sleep(AGGREGATOR_SETTLE).await;
         self.trace_flusher.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_tags_keep_gos_list() {
+        let tags = [
+            ("aca.replica.name", "r1"),
+            ("replica_name", "r1"),
+            ("_dd.origin", "containerapp"),
+            ("service", "svc"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let want = [("aca.replica.name", "r1"), ("_dd.origin", "containerapp")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(profile_tags(&tags), want);
     }
 }
