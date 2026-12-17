@@ -3,7 +3,7 @@
 
 use crate::aggregator::AggregatorHandle;
 use crate::api_key::ApiKeyFactory;
-use crate::datadog::{DdApi, MetricsIntakeUrlPrefix, RetryStrategy};
+use crate::datadog::{DdApi, MetricsIntakeUrlPrefix, RetryStrategy, SeriesFormat};
 use reqwest::{Client, Response, StatusCode};
 use std::sync::Arc;
 use tracing::{debug, error};
@@ -17,7 +17,8 @@ pub struct Flusher {
     client: Client,
     retry_strategy: RetryStrategy,
     aggregator_handle: AggregatorHandle,
-    compression_level: CompressionLevel,
+    compression_level: Option<CompressionLevel>,
+    series_format: SeriesFormat,
 }
 
 pub struct FlusherConfig {
@@ -26,7 +27,9 @@ pub struct FlusherConfig {
     pub metrics_intake_url_prefix: MetricsIntakeUrlPrefix,
     pub client: Client,
     pub retry_strategy: RetryStrategy,
-    pub compression_level: CompressionLevel,
+    /// zstd level for payloads; `None` sends them uncompressed.
+    pub compression_level: Option<CompressionLevel>,
+    pub series_format: SeriesFormat,
 }
 
 impl Flusher {
@@ -38,6 +41,7 @@ impl Flusher {
             retry_strategy: config.retry_strategy,
             aggregator_handle: config.aggregator_handle,
             compression_level: config.compression_level,
+            series_format: config.series_format,
         }
     }
 
@@ -51,6 +55,7 @@ impl Flusher {
                 self.client.clone(),
                 self.retry_strategy.clone(),
                 self.compression_level,
+                self.series_format,
             )),
             None => {
                 error!("Failed to create dd_api: failed to get API key");
@@ -75,6 +80,25 @@ impl Flusher {
             }
         };
 
+        self.flush_metrics(response.series, response.distributions)
+            .await
+    }
+
+    /// Like `flush`, but sends only the 10 s buckets that have ended; the current one stays in
+    /// the aggregator. Returns metrics that failed to send.
+    pub async fn flush_closed_buckets(
+        &self,
+    ) -> Option<(
+        Vec<crate::datadog::Series>,
+        Vec<datadog_protos::metrics::SketchPayload>,
+    )> {
+        let response = match self.aggregator_handle.flush_closed_buckets().await {
+            Ok(response) => response,
+            Err(e) => {
+                error!("Failed to flush aggregator: {}", e);
+                return Some((Vec::new(), Vec::new()));
+            }
+        };
         self.flush_metrics(response.series, response.distributions)
             .await
     }
@@ -276,8 +300,10 @@ mod tests {
             .expect("failed to create URL"),
             client: Client::builder().build().expect("failed to build client"),
             retry_strategy: RetryStrategy::Immediate(1),
-            compression_level: CompressionLevel::try_from(6)
-                .expect("failed to create compression level"),
+            compression_level: Some(
+                CompressionLevel::try_from(6).expect("failed to create compression level"),
+            ),
+            series_format: SeriesFormat::Json,
         });
 
         // Test with empty vectors
@@ -321,8 +347,10 @@ mod tests {
             .expect("failed to create URL"),
             client: Client::builder().build().expect("failed to build client"),
             retry_strategy: RetryStrategy::Immediate(1),
-            compression_level: CompressionLevel::try_from(6)
-                .expect("failed to create compression level"),
+            compression_level: Some(
+                CompressionLevel::try_from(6).expect("failed to create compression level"),
+            ),
+            series_format: SeriesFormat::Json,
         });
 
         // Create a series with actual metrics
@@ -369,8 +397,10 @@ mod tests {
             .expect("failed to create URL"),
             client: Client::builder().build().expect("failed to build client"),
             retry_strategy: RetryStrategy::Immediate(1),
-            compression_level: CompressionLevel::try_from(6)
-                .expect("failed to create compression level"),
+            compression_level: Some(
+                CompressionLevel::try_from(6).expect("failed to create compression level"),
+            ),
+            series_format: SeriesFormat::Json,
         });
 
         // Create a distribution sketch payload
@@ -440,8 +470,10 @@ mod tests {
             .expect("failed to create URL"),
             client: Client::builder().build().expect("failed to build client"),
             retry_strategy: RetryStrategy::Immediate(1),
-            compression_level: CompressionLevel::try_from(6)
-                .expect("failed to create compression level"),
+            compression_level: Some(
+                CompressionLevel::try_from(6).expect("failed to create compression level"),
+            ),
+            series_format: SeriesFormat::Json,
         });
 
         let series = || {

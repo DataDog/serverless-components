@@ -31,6 +31,12 @@ pub enum MetricValue {
     Gauge(f64),
     /// Dogstatsd 'distribution' metric type, histogram
     Distribution(DDSketch),
+    /// Dogstatsd 'histogram' and 'timing' types, aggregated by the agent: `(value, weight)`
+    /// samples. Parsed only by `parse_with_histograms_and_sets`.
+    Histogram(Vec<(f64, f64)>),
+    /// Dogstatsd 'set' type: the distinct values. Parsed only by
+    /// `parse_with_histograms_and_sets`.
+    Set(std::collections::HashSet<Ustr>),
 }
 
 impl MetricValue {
@@ -126,6 +132,11 @@ impl SortedTags {
             }
         }
         tags_as_vec
+    }
+
+    /// Removes every tag with key `tag_key`.
+    pub fn remove_key(&mut self, tag_key: &str) {
+        self.values.retain(|(k, _)| k != tag_key);
     }
 
     pub fn find_all(&self, tag_key: &str) -> Vec<&Ustr> {
@@ -246,6 +257,20 @@ pub fn timestamp_to_bucket(timestamp: i64) -> i64 {
 /// limits in [`constants`]. Any non-viable input will be discarded.
 /// example aj-test.increment:1|c|#user:aj-test from 127.0.0.1:50983
 pub fn parse(input: &str) -> Result<Metric, ParseError> {
+    parse_types(input, false)
+}
+
+/// Like `parse`, but also accepts histograms (`|h`), timings (`|ms`) and sets (`|s`), which the
+/// aggregator flushes as the Go Agent does.
+///
+/// # Errors
+///
+/// As `parse`.
+pub fn parse_with_histograms_and_sets(input: &str) -> Result<Metric, ParseError> {
+    parse_types(input, true)
+}
+
+fn parse_types(input: &str, histograms_and_sets: bool) -> Result<Metric, ParseError> {
     // Parse mandatory fields: <name>:<value>|<type>
     let (name_and_value, remaining) = next_field(input);
 
@@ -268,14 +293,19 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
     }
 
     // Checked before the values, which are not numbers for sets.
-    if matches!(metric_type, "h" | "s" | "ms") {
+    if !histograms_and_sets && matches!(metric_type, "h" | "s" | "ms") {
         return Err(ParseError::UnsupportedType(metric_type.to_string()));
     }
 
-    let vals = parse_values(values)?;
+    // A set's value is a string, kept whole.
+    let vals = if metric_type == "s" {
+        Vec::new()
+    } else {
+        parse_values(values)?
+    };
 
     match metric_type {
-        "c" | "g" | "d" => {}
+        "c" | "g" | "d" | "h" | "ms" | "s" => {}
         _ => {
             return Err(ParseError::Raw(format!(
                 "Invalid metric type: {metric_type}"
@@ -349,6 +379,8 @@ pub fn parse(input: &str) -> Result<Metric, ParseError> {
             MetricValue::Distribution(sketch)
         }
         "d" => MetricValue::Distribution(weighted_sketch(&vals, weight)),
+        "h" | "ms" => MetricValue::Histogram(vals.iter().map(|v| (*v, weight)).collect()),
+        "s" => MetricValue::Set(std::iter::once(Ustr::from(values)).collect()),
         #[allow(clippy::expect_used)]
         _ => MetricValue::Gauge(*vals.last().expect("parse_values returns a value")),
     };
@@ -459,7 +491,10 @@ mod tests {
     use proptest::{collection, option, strategy::Strategy, string::string_regex};
     use ustr::Ustr;
 
-    use crate::metric::{MetricValue, SortedTags, id, parse, sample_weight, timestamp_to_bucket};
+    use crate::metric::{
+        MetricValue, SortedTags, id, parse, parse_with_histograms_and_sets, sample_weight,
+        timestamp_to_bucket,
+    };
 
     use super::ParseError;
 
@@ -992,6 +1027,7 @@ mod tests {
                     d.max().unwrap(),
                     d.sum().unwrap(),
                 ),
+                v => panic!("{input} parsed as {v:?}"),
             };
             assert_eq!(parsed, expected, "{input}");
         }
@@ -1189,6 +1225,26 @@ mod tests {
         assert_eq!(metric.name.as_str(), "test.metric");
         assert_eq!(metric.timestamp, 1234567890);
         assert!(metric.tags.is_some());
+    }
+
+    #[test]
+    fn parse_histograms_and_sets() {
+        // (input, parse_with_histograms_and_sets value; `parse` rejects all of them)
+        let cases = [
+            ("h:5|h", "Histogram([(5.0, 1.0)])"),
+            ("h:1:2|h|@0.5", "Histogram([(1.0, 2.0), (2.0, 2.0)])"),
+            ("t:30|ms", "Histogram([(30.0, 1.0)])"),
+            ("s:alice|s", "Set({u!(\"alice\")})"),
+            ("s:a:b|s", "Set({u!(\"a:b\")})"),
+        ];
+        for (input, want) in cases {
+            let got = parse_with_histograms_and_sets(input).unwrap().value;
+            assert_eq!(format!("{got:?}"), want, "{input}");
+            assert!(
+                matches!(parse(input), Err(ParseError::UnsupportedType(_))),
+                "{input}"
+            );
+        }
     }
 
     #[test]

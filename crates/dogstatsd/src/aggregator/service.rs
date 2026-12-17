@@ -13,6 +13,8 @@ use ustr::Ustr;
 pub enum AggregatorCommand {
     InsertBatch(Vec<Metric>),
     Flush(oneshot::Sender<FlushResponse>),
+    /// Flushes only the buckets that have ended.
+    FlushClosedBuckets(oneshot::Sender<FlushResponse>),
     GetEntryById {
         name: Ustr,
         tags: Option<SortedTags>,
@@ -45,6 +47,17 @@ impl AggregatorHandle {
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
             .send(AggregatorCommand::Flush(response_tx))
+            .map_err(|e| format!("Failed to send flush command: {e}"))?;
+
+        response_rx
+            .await
+            .map_err(|e| format!("Failed to receive flush response: {e}"))
+    }
+
+    pub async fn flush_closed_buckets(&self) -> Result<FlushResponse, String> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(AggregatorCommand::FlushClosedBuckets(response_tx))
             .map_err(|e| format!("Failed to send flush command: {e}"))?;
 
         response_rx
@@ -127,6 +140,18 @@ impl AggregatorService {
                         distributions,
                     };
 
+                    if response_tx.send(response).is_err() {
+                        error!("Failed to send flush response - receiver dropped");
+                    }
+                }
+
+                AggregatorCommand::FlushClosedBuckets(response_tx) => {
+                    // A future timestamp maps to the current bucket.
+                    let current = crate::metric::timestamp_to_bucket(i64::MAX);
+                    let response = FlushResponse {
+                        series: self.aggregator.consume_metrics_before(current),
+                        distributions: self.aggregator.consume_distributions_before(current),
+                    };
                     if response_tx.send(response).is_err() {
                         error!("Failed to send flush response - receiver dropped");
                     }

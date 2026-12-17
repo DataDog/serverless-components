@@ -39,7 +39,7 @@ use dogstatsd::{
     aggregator::{AggregatorHandle, AggregatorService},
     api_key::ApiKeyFactory,
     constants::CONTEXTS,
-    datadog::{MetricsIntakeUrlPrefix, RetryStrategy, Site},
+    datadog::{MetricsIntakeUrlPrefix, RetryStrategy, SeriesFormat, Site},
     dogstatsd::{DogStatsD, DogStatsDConfig},
     flusher::{Flusher, FlusherConfig},
     util::parse_metric_namespace,
@@ -432,7 +432,8 @@ async fn start_aggregator(
                 metrics_intake_url_prefix,
                 client,
                 retry_strategy: RetryStrategy::LinearBackoff(3, 1),
-                compression_level: CompressionLevel::try_from(6).unwrap_or_default(),
+                compression_level: Some(CompressionLevel::try_from(6).unwrap_or_default()),
+                series_format: SeriesFormat::Json,
             });
             Some(metrics_flusher)
         }
@@ -460,6 +461,8 @@ async fn start_dogstatsd_listener(
         so_rcvbuf: None,
         buffer_size: None,
         queue_size: None,
+        histograms_and_sets: false,
+        drop_host_tag: false,
     };
 
     #[cfg(not(all(windows, feature = "windows-pipes")))]
@@ -470,6 +473,8 @@ async fn start_dogstatsd_listener(
         so_rcvbuf: None,
         buffer_size: None,
         queue_size: None,
+        histograms_and_sets: false,
+        drop_host_tag: false,
     };
     let dogstatsd_cancel_token = tokio_util::sync::CancellationToken::new();
 
