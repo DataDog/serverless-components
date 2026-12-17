@@ -522,15 +522,20 @@ dependencies = [
 name = "datadog-init"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "datadog-fips",
  "datadog-trace-agent",
  "dogstatsd",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "libdd-trace-utils 17.0.0",
  "reqwest",
  "serde",
  "serde_json",
  "serde_yaml",
+ "time",
  "tokio",
  "tokio-util",
  "tracing",

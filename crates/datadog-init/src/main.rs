@@ -9,29 +9,56 @@
 mod cases;
 mod core;
 mod enhanced;
+mod env;
+mod health;
 mod lifecycle;
 mod metadata;
 mod metrics;
+mod settings;
 mod tags;
 mod workload;
 
 use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
-    let filter = EnvFilter::try_from_env("DD_LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = lifecycle::Mode::from_args(&args);
+    // Before the runtime starts any thread, so setting our own env is sound.
+    let sidecar = mode == lifecycle::Mode::Sidecar;
+    for (k, v) in env::defaults(sidecar, |k| std::env::var_os(k).map(|_| String::new())) {
+        // SAFETY: still single-threaded here.
+        unsafe { std::env::set_var(k, v) };
+    }
+    let code = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt.block_on(run(mode, args)),
+        Err(e) => {
+            eprintln!("datadog-init: no tokio runtime: {e}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     let env = |k: &str| std::env::var(k).ok();
+    tracing_subscriber::fmt()
+        .with_max_level(settings::log_level(env("DD_LOG_LEVEL").as_deref()))
+        .event_format(settings::GoFormat(mode.logger_name()))
+        .init();
+
     let workload = workload::Workload::detect(env);
     if let Some(msg) = workload.unsupported_arch_message(std::env::consts::ARCH) {
         error!("{msg}");
     }
     // Go exits with log.Fatalf, whose message never reaches the output.
     if workload.init_fails(env) {
-        std::process::exit(1);
+        return 1;
+    }
+
+    let api_key = settings::api_key(env("DD_API_KEY").as_deref());
+    let has_key = api_key.is_some();
+    if let Some(port) = health::port(env("DD_HEALTH_PORT").as_deref()) {
+        health::start(port, has_key).await;
     }
 
     // Go runs as a sidecar when it gets no arguments.
@@ -39,18 +66,17 @@ async fn main() {
         origin: tags::origin(&workload).to_string(),
         tags: tags::trace_agent_tags(tags::trace_tags(&workload, args.is_empty(), env), env),
     };
-    let api_key = std::env::var("DD_API_KEY").unwrap_or_default();
-    let api_key = api_key.trim();
-    let (agent, metrics, metadata) = if api_key.is_empty() {
-        warn!(
-            "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
-        );
-        (None, None, None)
-    } else {
+    // Without a key Go runs the app with no trace agent and DogStatsD off. Logs still pass through.
+    let (agent, metrics, metadata) = if let Some(api_key) = api_key.as_deref() {
         let agent = if core::apm_enabled(env("DD_APM_ENABLED").as_deref()) {
-            core::Agent::start(&workload, span_modifier, tags::function_tags(env), env)
-                .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
-                .ok()
+            match core::Agent::start(&workload, span_modifier, tags::function_tags(env), env).await
+            {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    error!("datadog-init: trace agent not started: {e}");
+                    None
+                }
+            }
         } else {
             info!("Trace agent is disabled");
             None
@@ -63,10 +89,20 @@ async fn main() {
         let tags = tags::trace_tags(&workload, args.is_empty(), env);
         let metadata = metadata::start(api_key, &workload, &tags, &args, env);
         (agent, metrics, metadata)
+    } else {
+        warn!(
+            "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
+        );
+        (None, None, None)
     };
 
-    let signals = lifecycle::listen_for_signals();
-    let code = lifecycle::run_in_process(&args, signals).await;
+    // Both modes end with the same shutdown flush.
+    let code = match mode {
+        lifecycle::Mode::Sidecar => lifecycle::run_sidecar().await,
+        lifecycle::Mode::InProcess => {
+            lifecycle::run_in_process(&args, lifecycle::listen_for_signals()).await
+        }
+    };
     if let Some(agent) = agent {
         agent.flush().await;
     }
@@ -77,5 +113,5 @@ async fn main() {
     if let Some(metadata) = metadata {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(250), metadata).await;
     }
-    std::process::exit(code);
+    code
 }

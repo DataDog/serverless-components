@@ -48,12 +48,6 @@ fn profile_tags(tags: &std::collections::HashMap<String, String>) -> Vec<(String
         .collect()
 }
 
-/// Lets traces received just before exit reach the aggregator.
-const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
-
-/// Go's `traceStopTimeout`: how long shutdown waits for the trace agent's last stats.
-const STOP_TIMEOUT: Duration = Duration::from_millis(2500);
-
 /// Go's `apm_config.span_derived_primary_tags` (honored because serverless-init sets
 /// `serverless.enabled`): a JSON list of span tag keys used as extra stats dimensions. A value
 /// that is not a JSON list is logged and ignored.
@@ -76,6 +70,17 @@ pub fn apm_enabled(raw: Option<&str>) -> bool {
     }
 }
 
+/// Lets traces received just before exit reach the aggregator. Counted inside
+/// `TRACE_STOP_TIMEOUT`, like Go's trace agent draining in-flight traces in Stop.
+const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
+
+/// Go's per-step shutdown limit for stopping (and flushing) the trace agent
+/// (traceStopTimeout, main.go:104). Overrun logs a warning and shutdown goes on.
+const TRACE_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// How long to wait for the trace agent to listen before starting the app anyway.
+const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct Agent {
     trace_flusher: Arc<ServerlessTraceFlusher>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -83,9 +88,10 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Starts the trace agent in the background.
+    /// Starts the trace agent in the background and returns once it accepts connections, so
+    /// the app's first span is answered (Go starts the app after its agent components).
     /// `span_modifier` sets the workload's origin and tags on every span.
-    pub fn start(
+    pub async fn start(
         workload: &Workload,
         span_modifier: SpanModifier,
         function_tags: std::collections::HashMap<String, String>,
@@ -150,12 +156,18 @@ impl Agent {
             });
         }
 
+        let port = config.dd_apm_receiver_port;
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             if let Err(e) = agent.start_mini_agent(shutdown_rx, concentrator_task).await {
                 error!("datadog-init: trace agent stopped: {e:?}");
             }
         });
+        if !wait_for_listener(port, LISTEN_TIMEOUT).await {
+            warn!(
+                "datadog-init: trace agent not listening on port {port} after {LISTEN_TIMEOUT:?}"
+            );
+        }
         Ok(Agent {
             trace_flusher,
             shutdown_tx,
@@ -164,15 +176,38 @@ impl Agent {
     }
 
     /// Sends every buffered trace, then stops the agent, which force-flushes the stats
-    /// (open buckets too), bounded like Go's Stop.
+    /// (open buckets too), giving up after Go's trace stop limit.
     pub async fn flush(self) {
-        tokio::time::sleep(AGGREGATOR_SETTLE).await;
-        self.trace_flusher.flush().await;
-        let _ = self.shutdown_tx.send(true);
-        if tokio::time::timeout(STOP_TIMEOUT, self.task).await.is_err() {
-            warn!("datadog-init: trace agent did not stop in time, continuing shutdown");
+        let stop = async {
+            tokio::time::sleep(AGGREGATOR_SETTLE).await;
+            self.trace_flusher.flush().await;
+            let _ = self.shutdown_tx.send(true);
+            let _ = self.task.await;
+        };
+        if !within(TRACE_STOP_TIMEOUT, stop).await {
+            warn!(
+                "Trace agent did not stop in time, continuing shutdown: context deadline exceeded"
+            );
         }
     }
+}
+
+/// Runs one shutdown step for at most `limit`. Returns false if the step was cut off.
+async fn within(limit: Duration, step: impl std::future::Future<Output = ()>) -> bool {
+    tokio::time::timeout(limit, step).await.is_ok()
+}
+
+/// Polls until something accepts TCP connections on localhost `port`, or `timeout` passes.
+async fn wait_for_listener(port: u16, timeout: Duration) -> bool {
+    let poll = async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(timeout, poll).await.is_ok()
 }
 
 #[cfg(test)]
@@ -236,5 +271,22 @@ mod tests {
         for (raw, want) in cases {
             assert_eq!(apm_enabled(raw), want, "{raw:?}");
         }
+    }
+
+
+    #[tokio::test]
+    async fn within_cuts_off_a_step_that_overruns_its_limit() {
+        assert!(within(Duration::from_secs(1), async {}).await);
+        let slow = tokio::time::sleep(Duration::from_secs(5));
+        assert!(!within(Duration::from_millis(20), slow).await);
+    }
+
+    #[tokio::test]
+    async fn wait_for_listener_sees_a_bound_port_and_times_out_on_a_free_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap().port();
+        assert!(wait_for_listener(bound, Duration::from_secs(1)).await);
+        drop(listener);
+        assert!(!wait_for_listener(bound, Duration::from_millis(50)).await);
     }
 }
