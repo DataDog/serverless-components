@@ -69,6 +69,9 @@ const RESERVED_KEYS: [&str; 7] = [
 /// Resource attribute prefixes that are not copied onto the entry
 const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
 
+/// Values the Functions host puts in `status` for an invocation result or health check
+const HOST_STATUS_VALUES: [&str; 5] = ["Succeeded", "Failed", "Degraded", "Healthy", "Unhealthy"];
+
 /// An attribute whose value is missing
 static EMPTY_VALUE: AnyValue = AnyValue { value: None };
 
@@ -237,6 +240,7 @@ fn low_u64(bytes: &[u8]) -> u64 {
 /// - Resource attributes do not become tags.
 /// - The time is the typed timestamp field (ms); the ns value is kept as otel.timestamp.
 /// - An empty status becomes info.
+/// - A status attribute that holds a Functions host result (HOST_STATUS_VALUES) is ignored; otherwise it will be mapped to the wrong level at intake.
 /// - Attributes named like a typed field become `otel.<name>`, or are dropped if that name is taken.
 fn transform(
     record: &LogRecord,
@@ -254,7 +258,15 @@ fn transform(
         let value = value_of(kv);
         match kv.key.to_lowercase().as_str() {
             "msg" | "message" | "log" => message = as_string(value),
-            "status" | "severity" | "level" | "syslog.severity" => status = as_string(value),
+            "status" | "severity" | "level" | "syslog.severity" => {
+                let value = as_string(value);
+                if !HOST_STATUS_VALUES
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(&value))
+                {
+                    status = value;
+                }
+            }
             "traceid" | "trace_id" | "contextmap.traceid" | "oteltraceid" => {
                 let id = as_string(value);
                 match decode_hex::<16>(&id) {
@@ -385,12 +397,10 @@ fn transform(
         .unwrap_or_default();
     let ddsource = base.source_for(scope_name);
     // Intake's agent-json parser drops every root key except the typed fields, but extracts the attributes of a JSON message
-    let message = if attrs.is_empty() {
-        message
-    } else {
-        attrs.insert("message".into(), message.into());
-        Value::Object(attrs).to_string()
-    };
+    // Intake normalizes a `status` only when it's inside the message
+    attrs.insert("message".into(), message.into());
+    attrs.insert("status".into(), status.clone().into());
+    let message = Value::Object(attrs).to_string();
 
     IntakeEntry {
         message,
@@ -404,7 +414,7 @@ fn transform(
     }
 }
 
-/// Maps every log record in the request, adds base metadata, and builds the nested message. Records with no time get `now_ms` (Unix ms).
+/// Maps every log record in the request. Records with no time get `now_ms` (Unix ms).
 pub fn translate(
     request: &ExportLogsServiceRequest,
     now_ms: i64,
@@ -971,6 +981,42 @@ mod tests {
                 }),
             },
             Case {
+                name: "host results are not statuses: severity text is used",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    severity_number: 9,
+                    severity_text: "Information".into(),
+                    attributes: vec![str_attr("status", "Succeeded")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "Information",
+                    "otel.scope.name": "x",
+                    "otel.severity_number": "9",
+                    "otel.severity_text": "Information",
+                }),
+            },
+            Case {
+                name: "a failed host result falls back to the severity number when there is no text",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    severity_number: 17,
+                    attributes: vec![str_attr("Status", "failed")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "",
+                    "timestamp": NOW_MS,
+                    "status": "error",
+                    "otel.scope.name": "x",
+                    "otel.severity_number": "17",
+                }),
+            },
+            Case {
                 name: "maps nested past the depth limit become a JSON string",
                 resource: vec![],
                 scope: named_scope("x"),
@@ -1092,14 +1138,16 @@ mod tests {
     }
 
     #[test]
-    fn translate_keeps_a_message_without_attributes_plain() {
+    fn translate_puts_the_status_in_the_message() {
         let record = LogRecord {
             body: body("plain"),
             ..Default::default()
         };
         let request = request(vec![], InstrumentationScope::default(), record);
         let entries = translate(&request, NOW_MS, &BaseFields::default());
-        assert_eq!(entries[0].message, "plain");
+        let inner: Value = serde_json::from_str(&entries[0].message).expect("nested message");
+        assert_eq!(inner, json!({"message": "plain", "status": "info"}));
+        assert_eq!(entries[0].status.as_deref(), Some("info"));
     }
 
     #[test]
