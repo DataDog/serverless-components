@@ -45,6 +45,7 @@ fn opw_config(mock_url: &str) -> LogFlusherConfig {
         use_compression: false,
         compression_level: 0,
         flush_timeout: Duration::from_secs(5),
+        format: datadog_logs_agent::IntakeFormat::default(),
     }
 }
 
@@ -422,6 +423,7 @@ async fn test_opw_mode_uses_custom_url_and_omits_dd_protocol() {
         use_compression: false,
         compression_level: 0,
         flush_timeout: Duration::from_secs(5),
+        format: datadog_logs_agent::IntakeFormat::default(),
     };
 
     let result = LogFlusher::new(config, build_client(), handle)
@@ -468,6 +470,7 @@ async fn test_opw_mode_disables_compression_regardless_of_config() {
         use_compression: true,
         compression_level: 3,
         flush_timeout: Duration::from_secs(5),
+        format: datadog_logs_agent::IntakeFormat::default(),
     };
 
     let result = LogFlusher::new(config, build_client(), handle)
@@ -611,6 +614,7 @@ async fn test_additional_endpoints_receive_same_batch() {
         use_compression: false,
         compression_level: 0,
         flush_timeout: Duration::from_secs(5),
+        format: datadog_logs_agent::IntakeFormat::default(),
     };
 
     let result = LogFlusher::new(config, build_client(), handle)
@@ -659,6 +663,7 @@ async fn test_additional_endpoint_failure_does_not_affect_return_value() {
         use_compression: false,
         compression_level: 0,
         flush_timeout: Duration::from_secs(5),
+        format: datadog_logs_agent::IntakeFormat::default(),
     };
 
     let result = LogFlusher::new(config, build_client(), handle)

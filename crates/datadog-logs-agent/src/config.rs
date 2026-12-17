@@ -24,6 +24,45 @@ pub enum Destination {
     DatadogUrl { url: String },
 }
 
+/// The compression applied to a batch when `use_compression` is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompressionKind {
+    /// `Content-Encoding: zstd`, at `compression_level`.
+    #[default]
+    Zstd,
+    /// `Content-Encoding: gzip`, at `compression_level` clamped to 0..=9.
+    Gzip,
+}
+
+/// Request details that differ between the Agents built on this crate. The default is this
+/// crate's own format: zstd, `DD-PROTOCOL: agent-json` on Datadog intakes and nothing else.
+#[derive(Debug, Clone)]
+pub struct IntakeFormat {
+    /// The compression used when `use_compression` is on.
+    pub compression_kind: CompressionKind,
+    /// The `DD-PROTOCOL` header for Datadog intakes; `None` leaves it out.
+    pub protocol: Option<String>,
+    /// Headers sent with every request, to every endpoint.
+    pub headers: Vec<(String, String)>,
+    /// Send `Content-Encoding: identity` with uncompressed batches.
+    pub identity_encoding: bool,
+    /// Send `dd-message-timestamp` (the batch's last log `timestamp`) and
+    /// `dd-current-timestamp` (when the request is built), both in ms.
+    pub timestamp_headers: bool,
+}
+
+impl Default for IntakeFormat {
+    fn default() -> Self {
+        Self {
+            compression_kind: CompressionKind::Zstd,
+            protocol: Some("agent-json".to_string()),
+            headers: Vec::new(),
+            identity_encoding: false,
+            timestamp_headers: false,
+        }
+    }
+}
+
 /// Configuration for [`LogFlusher`](crate::flusher::LogFlusher).
 #[derive(Debug, Clone)]
 pub struct LogFlusherConfig {
@@ -40,14 +79,17 @@ pub struct LogFlusherConfig {
     /// Each endpoint uses its own API key and full intake URL.
     pub additional_endpoints: Vec<LogsAdditionalEndpoint>,
 
-    /// Enable zstd compression (ignored in OPW mode, which is always uncompressed).
+    /// Enable compression (ignored in OPW mode, which is always uncompressed).
     pub use_compression: bool,
 
-    /// zstd compression level (ignored when `use_compression` is false).
+    /// Compression level (ignored when `use_compression` is false).
     pub compression_level: i32,
 
     /// Per-request timeout.
     pub flush_timeout: Duration,
+
+    /// Compression kind and headers; see [`IntakeFormat`].
+    pub format: IntakeFormat,
 }
 
 impl LogFlusherConfig {
@@ -108,6 +150,7 @@ impl LogFlusherConfig {
             use_compression,
             compression_level,
             flush_timeout: Duration::from_secs(flush_timeout_secs),
+            format: IntakeFormat::default(),
         }
     }
 }

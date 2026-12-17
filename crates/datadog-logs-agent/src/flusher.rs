@@ -9,7 +9,7 @@ use tracing::{debug, error, warn};
 use zstd::stream::write::Encoder;
 
 use crate::aggregator::AggregatorHandle;
-use crate::config::{Destination, LogFlusherConfig};
+use crate::config::{CompressionKind, Destination, LogFlusherConfig};
 use crate::errors::FlushError;
 
 /// Maximum number of send attempts before giving up on a batch.
@@ -167,9 +167,18 @@ impl LogFlusher {
         api_key: &str,
         is_datadog_intake: bool,
     ) -> Result<(), Box<reqwest::RequestBuilder>> {
+        let format = &self.config.format;
         let (body, content_encoding) = if compress {
-            match compress_zstd(batch, self.config.compression_level) {
-                Ok(compressed) => (compressed, Some("zstd")),
+            let compressed = match format.compression_kind {
+                CompressionKind::Zstd => {
+                    compress_zstd(batch, self.config.compression_level).map(|c| (c, "zstd"))
+                }
+                CompressionKind::Gzip => {
+                    compress_gzip(batch, self.config.compression_level).map(|c| (c, "gzip"))
+                }
+            };
+            match compressed {
+                Ok((compressed, encoding)) => (compressed, Some(encoding)),
                 Err(e) => {
                     warn!("failed to compress log batch, sending uncompressed: {e}");
                     (batch.to_vec(), None)
@@ -178,6 +187,7 @@ impl LogFlusher {
         } else {
             (batch.to_vec(), None)
         };
+        let content_encoding = content_encoding.or(format.identity_encoding.then_some("identity"));
 
         let mut req = self
             .client
@@ -186,12 +196,26 @@ impl LogFlusher {
             .header("DD-API-KEY", api_key)
             .header("Content-Type", "application/json");
 
-        if is_datadog_intake {
-            req = req.header("DD-PROTOCOL", "agent-json");
+        for (name, value) in &format.headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+
+        if is_datadog_intake && let Some(protocol) = &format.protocol {
+            req = req.header("DD-PROTOCOL", protocol.as_str());
         }
 
         if let Some(enc) = content_encoding {
             req = req.header("Content-Encoding", enc);
+        }
+
+        if format.timestamp_headers {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default();
+            req = req
+                .header("dd-message-timestamp", last_timestamp(batch).to_string())
+                .header("dd-current-timestamp", now.to_string());
         }
 
         let req = req.body(body);
@@ -285,13 +309,44 @@ fn compress_zstd(data: &[u8], level: i32) -> Result<Vec<u8>, FlushError> {
         .map_err(|e| FlushError::Compression(e.to_string()))
 }
 
+/// gzip at `level` clamped to 0..=9, as the Go Agent's gzip compressor does.
+fn compress_gzip(data: &[u8], level: i32) -> Result<Vec<u8>, FlushError> {
+    let level = u32::try_from(level.clamp(0, 9)).unwrap_or(6);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+    encoder
+        .write_all(data)
+        .map_err(|e| FlushError::Compression(e.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|e| FlushError::Compression(e.to_string()))
+}
+
+/// The `timestamp` of the last log in a serialized batch, or 0. The key can't occur inside a
+/// JSON string: there its closing quote would be escaped.
+fn last_timestamp(batch: &[u8]) -> i64 {
+    const KEY: &[u8] = b"\"timestamp\":";
+    let Some(at) = batch.windows(KEY.len()).rposition(|w| w == KEY) else {
+        return 0;
+    };
+    let digits: Vec<u8> = batch[at + KEY.len()..]
+        .iter()
+        .copied()
+        .skip_while(u8::is_ascii_whitespace)
+        .take_while(|b| b.is_ascii_digit() || *b == b'-')
+        .collect();
+    std::str::from_utf8(&digits)
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 // Tests use plain reqwest client to connect to local mock server
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::aggregator::AggregatorService;
-    use crate::config::{Destination, LogFlusherConfig};
+    use crate::config::{CompressionKind, Destination, LogFlusherConfig};
     use crate::intake_entry::IntakeEntry;
     use crate::logs_additional_endpoint::LogsAdditionalEndpoint;
     use mockito::Matcher;
@@ -313,6 +368,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         }
     }
 
@@ -360,6 +416,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -403,6 +460,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -491,6 +549,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -647,6 +706,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -722,6 +782,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -822,6 +883,7 @@ mod tests {
             use_compression: true,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -860,6 +922,7 @@ mod tests {
             use_compression: true, // flag set but must not reach OPW
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -911,6 +974,7 @@ mod tests {
             use_compression: false,
             compression_level: 3,
             flush_timeout: Duration::from_secs(5),
+            format: crate::config::IntakeFormat::default(),
         };
 
         let client = reqwest::Client::builder().build().expect("client");
@@ -924,5 +988,116 @@ mod tests {
             result.is_empty(),
             "additional-endpoint failures are best-effort and must not be tracked for retry"
         );
+    }
+
+    /// A custom format: gzip, no `DD-PROTOCOL`, extra headers and the timestamp headers, on
+    /// the primary and the additional endpoints alike.
+    #[tokio::test]
+    async fn test_custom_format_gzip_and_headers() {
+        let (service, handle) = AggregatorService::new();
+        let _task = tokio::spawn(service.run());
+
+        let mut primary = mockito::Server::new_async().await;
+        let mut extra = mockito::Server::new_async().await;
+        let expect = |server: &mut mockito::Server, key: &'static str| {
+            server
+                .mock("POST", "/api/v2/logs")
+                .match_header("DD-API-KEY", key)
+                .match_header("DD-EVP-ORIGIN", "serverless")
+                .match_header("DD-PROTOCOL", Matcher::Missing)
+                .match_header("Content-Encoding", "gzip")
+                .match_header("dd-message-timestamp", "1700000000000")
+                .match_header("dd-current-timestamp", Matcher::Regex(r"^\d{13}$".into()))
+                .with_status(202)
+                .expect(1)
+                .create()
+        };
+        let primary_mock = expect(&mut primary, "test-api-key");
+        let extra_mock = expect(&mut extra, "extra-key");
+
+        let config = LogFlusherConfig {
+            mode: Destination::DatadogUrl {
+                url: format!("{}/api/v2/logs", primary.url()),
+            },
+            additional_endpoints: vec![LogsAdditionalEndpoint {
+                api_key: "extra-key".to_string(),
+                url: format!("{}/api/v2/logs", extra.url()),
+                is_reliable: true,
+            }],
+            use_compression: true,
+            compression_level: 6,
+            format: crate::config::IntakeFormat {
+                compression_kind: CompressionKind::Gzip,
+                protocol: None,
+                headers: vec![("DD-EVP-ORIGIN".to_string(), "serverless".to_string())],
+                identity_encoding: true,
+                timestamp_headers: true,
+            },
+            ..config_for_mock(&primary.url())
+        };
+        let client = reqwest::Client::builder().build().expect("client");
+        let flusher = LogFlusher::new(config, client, handle.clone());
+        handle
+            .insert_batch(vec![make_entry("a"), make_entry("b")])
+            .expect("insert");
+        assert!(flusher.flush(vec![]).await.is_empty());
+        primary_mock.assert_async().await;
+        extra_mock.assert_async().await;
+    }
+
+    /// Uncompressed batches say `Content-Encoding: identity` when asked to.
+    #[tokio::test]
+    async fn test_identity_encoding_when_uncompressed() {
+        let (service, handle) = AggregatorService::new();
+        let _task = tokio::spawn(service.run());
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/api/v2/logs")
+            .match_header("Content-Encoding", "identity")
+            .with_status(202)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut config = config_for_mock(&server.url());
+        config.format.identity_encoding = true;
+        let client = reqwest::Client::builder().build().expect("client");
+        let flusher = LogFlusher::new(config, client, handle.clone());
+        handle.insert_batch(vec![make_entry("a")]).expect("insert");
+        assert!(flusher.flush(vec![]).await.is_empty());
+        mock.assert_async().await;
+    }
+
+    #[test]
+    fn test_gzip_round_trip_and_level_clamp() {
+        use std::io::Read as _;
+        for level in [-5, 1, 6, 42] {
+            let gz = compress_gzip(b"[{\"message\":\"x\"}]", level).expect("gzip");
+            let mut out = String::new();
+            flate2::read::GzDecoder::new(gz.as_slice())
+                .read_to_string(&mut out)
+                .expect("gunzip");
+            assert_eq!(out, "[{\"message\":\"x\"}]");
+        }
+    }
+
+    #[test]
+    fn test_last_timestamp() {
+        let cases: [(&[u8], i64); 4] = [
+            (b"[]", 0),
+            (br#"[{"message":"a","timestamp":1}]"#, 1),
+            (
+                br#"[{"timestamp":1,"message":"x"},{"message":"\"timestamp\":9","timestamp":2}]"#,
+                2,
+            ),
+            (br#"[{"timestamp":3,"message":"\"timestamp\":9"}]"#, 3),
+        ];
+        for (batch, want) in cases {
+            assert_eq!(
+                last_timestamp(batch),
+                want,
+                "{}",
+                String::from_utf8_lossy(batch)
+            );
+        }
     }
 }
