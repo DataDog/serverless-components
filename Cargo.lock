@@ -511,12 +511,16 @@ name = "datadog-init"
 version = "0.1.0"
 dependencies = [
  "datadog-fips",
+ "datadog-logs-agent",
  "datadog-trace-agent",
  "dogstatsd",
+ "glob",
  "libc",
  "libdd-trace-utils",
+ "regex",
  "reqwest",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tokio",
  "tokio-util",

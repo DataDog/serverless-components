@@ -8,17 +8,21 @@ description = "Rust port of serverless-init: runs the user's app and the Datadog
 [dependencies]
 datadog-fips = { path = "../datadog-fips", default-features = true }
 dogstatsd = { path = "../dogstatsd" }
+datadog-logs-agent = { path = "../datadog-logs-agent" }
+glob = "0.3"
+regex = { version = "1.10.6", default-features = false, features = ["std", "perf", "unicode"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 reqwest = { version = "0.12.4", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 datadog-trace-agent = { path = "../datadog-trace-agent" }
 libc = "0.2"
 libdd-trace-utils = { workspace = true, features = ["https"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal", "io-util", "io-std"] }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "registry"] }
 
 [dev-dependencies]
-serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 
 [[bin]]

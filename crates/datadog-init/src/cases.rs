@@ -24,6 +24,9 @@ pub struct Case {
 pub struct Input {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// `logs.source`: the workload's default source.
+    #[serde(default)]
+    pub default: String,
 }
 
 pub fn load(id: &str) -> Vec<Case> {

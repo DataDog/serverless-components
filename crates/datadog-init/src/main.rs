@@ -12,8 +12,12 @@ mod cgroup;
 mod core;
 mod enhanced;
 mod lifecycle;
+mod logs;
 mod metrics;
+mod multiline;
+mod rules;
 mod tags;
+mod tailer;
 mod workload;
 
 use tracing::{error, warn};
@@ -60,13 +64,22 @@ async fn main() {
         (agent, metrics)
     };
 
+    // Go starts the logs agent even without an API key.
+    let mut logs = logs::Logs::start(&workload, args.is_empty(), api_key, env)
+        .inspect_err(|e| error!("datadog-init: logs agent not started: {e}"))
+        .ok();
+    let capture = logs.as_mut().and_then(logs::Logs::take_capture);
+
     let signals = lifecycle::listen_for_signals();
-    let code = lifecycle::run_in_process(&args, signals).await;
+    let code = lifecycle::run_in_process(&args, signals, capture).await;
     if let Some(agent) = agent {
         agent.flush().await;
     }
     if let Some(metrics) = metrics {
         metrics.shutdown().await;
+    }
+    if let Some(logs) = logs {
+        logs.shutdown().await;
     }
     std::process::exit(code);
 }
