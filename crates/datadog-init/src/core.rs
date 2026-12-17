@@ -82,6 +82,8 @@ const TRACE_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Agent {
+    /// The receiver's port.
+    pub port: u16,
     trace_flusher: Arc<ServerlessTraceFlusher>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -157,6 +159,7 @@ impl Agent {
             );
         }
         Ok(Agent {
+            port,
             trace_flusher,
             shutdown_tx,
             task,

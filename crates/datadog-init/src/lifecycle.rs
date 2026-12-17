@@ -96,17 +96,28 @@ pub fn listen_for_signals() -> mpsc::UnboundedReceiver<i32> {
 /// code datadog-init should exit with (see [`exit_code`]). With `capture`, the child's stdout
 /// and stderr go through pipes: each read is written to our own stdout/stderr first, then
 /// queued for the logs pipeline. Like Go's `cmd.Wait`, this returns once the pipes are drained.
+#[cfg(test)]
 pub async fn run_in_process(
     args: &[String],
     signals: mpsc::UnboundedReceiver<i32>,
     capture: Option<mpsc::Sender<Captured>>,
 ) -> i32 {
+    run_in_process_with_error(args, signals, capture).await.0
+}
+
+/// [`run_in_process`], also returning Go's error text (`runErr.Error()`) when the run was not
+/// a clean exit 0.
+pub async fn run_in_process_with_error(
+    args: &[String],
+    signals: mpsc::UnboundedReceiver<i32>,
+    capture: Option<mpsc::Sender<Captured>>,
+) -> (i32, Option<String>) {
     let result = run_child(args, signals, capture).await;
     if let Err(e) = &result {
         // Go logs this for every run that isn't a clean exit 0, not just a failed start.
         error!("ERROR: Failed to execute command: {e}");
     }
-    exit_code(&result)
+    (exit_code(&result), result.err().map(|e| e.to_string()))
 }
 
 /// Splits datadog-init's arguments into the program and its args, like Go's
@@ -145,9 +156,41 @@ impl std::fmt::Display for RunError {
             }
             RunError::Start(program, e) => write!(f, "fork/exec {program}: {e}"),
             RunError::Wait(e) => write!(f, "wait: {e}"),
-            RunError::Exited(status) => write!(f, "{status}"),
+            RunError::Exited(status) => write!(f, "{}", go_exit_text(*status)),
         }
     }
+}
+
+/// Go's `ExitError` text: `exit status N`, or `signal: <name>` for a signal death.
+fn go_exit_text(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit status {code}"),
+        (None, Some(sig)) => format!("signal: {}", go_signal_name(sig)),
+        (None, None) => status.to_string(),
+    }
+}
+
+/// Go's `syscall.Signal.String()` on Linux for the common signals; others as `signal N`
+/// (Go names every Linux signal; the rare ones are not copied).
+fn go_signal_name(sig: i32) -> String {
+    let name = match sig {
+        libc::SIGHUP => "hangup",
+        libc::SIGINT => "interrupt",
+        libc::SIGQUIT => "quit",
+        libc::SIGILL => "illegal instruction",
+        libc::SIGABRT => "aborted",
+        libc::SIGBUS => "bus error",
+        libc::SIGFPE => "floating point exception",
+        libc::SIGKILL => "killed",
+        libc::SIGUSR1 => "user defined signal 1",
+        libc::SIGSEGV => "segmentation fault",
+        libc::SIGUSR2 => "user defined signal 2",
+        libc::SIGPIPE => "broken pipe",
+        libc::SIGALRM => "alarm clock",
+        libc::SIGTERM => "terminated",
+        _ => return format!("signal {sig}"),
+    };
+    name.to_string()
 }
 
 /// Go's `exitcode.From`: the child's code; -1 for a signal death, which `os.Exit(-1)` turns
@@ -409,5 +452,25 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_file(&ready);
         assert_eq!(code, 7);
+    }
+
+    #[test]
+    fn go_exit_text() {
+        // raw wait status -> Go's ExitError text
+        let cases = [
+            (3 << 8, "exit status 3"),
+            (0, "exit status 0"),
+            (libc::SIGTERM, "signal: terminated"),
+            (libc::SIGKILL, "signal: killed"),
+            (libc::SIGSYS, "other"),
+        ];
+        for (raw, want) in cases {
+            let status = ExitStatus::from_raw(raw);
+            let want = match want {
+                "other" => format!("signal: signal {raw}"),
+                w => w.to_string(),
+            };
+            assert_eq!(super::go_exit_text(status), want, "{raw}");
+        }
     }
 }

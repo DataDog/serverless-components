@@ -138,6 +138,32 @@ pub fn identity(workload: &Workload, get: impl Fn(&str) -> Option<String>) -> Op
                 ..Identity::default()
             }
         }
+        // Go's `CloudRunJobs.GetMetadata`: the regional execution, with its job as the parent
+        // (not a prefix of it). The job must be known for both.
+        Workload::CloudRunJob { gcp } => {
+            let project = gcp.project_id.clone().unwrap_or_default();
+            let region = gcp.location.clone().unwrap_or_default();
+            let (job, execution) = (var("CLOUD_RUN_JOB"), var("CLOUD_RUN_EXECUTION"));
+            let known = !project.is_empty() && !region.is_empty() && !job.is_empty();
+            let base = format!("//run.googleapis.com/projects/{project}/locations/{region}");
+            Identity {
+                workload_type: "cloud_run_job",
+                resource_id: if known && !execution.is_empty() {
+                    format!("{base}/executions/{execution}")
+                } else {
+                    String::new()
+                },
+                parent_resource_id: if known {
+                    format!("{base}/jobs/{job}")
+                } else {
+                    String::new()
+                },
+                resource_name: job,
+                region,
+                gcp_project_id: project,
+                ..Identity::default()
+            }
+        }
         _ => return None,
     };
     (!identity.resource_id.trim().is_empty()).then_some(identity)
@@ -517,6 +543,49 @@ mod tests {
                 (i.workload_type, i.resource_id, i.parent_resource_id)
             });
             assert_eq!(got, want, "{function} {gcp:?} {env:?}");
+        }
+    }
+
+    #[test]
+    fn cloud_run_job_identity() {
+        use crate::gcp::GcpMetadata;
+        let known = GcpMetadata {
+            container_id: None,
+            location: Some("us-east1".to_string()),
+            project_id: Some("proj".to_string()),
+        };
+        let base = "//run.googleapis.com/projects/proj/locations/us-east1";
+        let full = [("CLOUD_RUN_JOB", "Job"), ("CLOUD_RUN_EXECUTION", "Job-x1")];
+        // (metadata, env) -> (resource ID, parent) or None for no identity
+        type Case<'a> = (
+            &'a GcpMetadata,
+            &'a [(&'a str, &'a str)],
+            Option<(String, String)>,
+        );
+        let cases: [Case; 4] = [
+            (
+                &known,
+                &full,
+                Some((
+                    format!("{base}/executions/Job-x1"),
+                    format!("{base}/jobs/Job"),
+                )),
+            ),
+            (&known, &[("CLOUD_RUN_JOB", "Job")], None),
+            (&known, &[("CLOUD_RUN_EXECUTION", "Job-x1")], None),
+            (&GcpMetadata::default(), &full, None),
+        ];
+        for (gcp, env, want) in cases {
+            let w = Workload::CloudRunJob { gcp: gcp.clone() };
+            let got = identity(&w, lookup(env)).map(|i| {
+                assert_eq!(
+                    (i.workload_type, i.resource_name.as_str(), i.region.as_str()),
+                    ("cloud_run_job", "Job", "us-east1")
+                );
+                assert_eq!(i.gcp_project_id, "proj");
+                (i.resource_id, i.parent_resource_id)
+            });
+            assert_eq!(got, want, "{gcp:?} {env:?}");
         }
     }
 

@@ -14,6 +14,7 @@ mod enhanced;
 mod env;
 mod gcp;
 mod health;
+mod job;
 mod lifecycle;
 mod logs;
 mod metadata;
@@ -74,10 +75,18 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     }
 
     // Go runs as a sidecar when it gets no arguments.
-    let span_modifier = datadog_trace_agent::trace_processor::SpanModifier {
+    let mut span_modifier = datadog_trace_agent::trace_processor::SpanModifier {
         origin: tags::origin(&workload).to_string(),
         tags: tags::trace_agent_tags(tags::trace_tags(&workload, args.is_empty(), env), env),
+        job: None,
     };
+    // Go's Cloud Run jobs task span, when APM and DD_TRACE_ENABLED are on (and a key is set).
+    let job = (matches!(workload, workload::Workload::CloudRunJob { .. })
+        && api_key.is_some()
+        && core::apm_enabled(env("DD_APM_ENABLED").as_deref())
+        && job::trace_enabled(env("DD_TRACE_ENABLED").as_deref()))
+    .then(|| job::Job::new(&span_modifier.tags));
+    span_modifier.job = job.as_ref().map(job::Job::modifier);
     // Without a key Go runs the app with no trace agent and DogStatsD off. Logs still pass through.
     let (agent, metrics, metadata) = if let Some(api_key) = api_key.as_deref() {
         let agent = if core::apm_enabled(env("DD_APM_ENABLED").as_deref()) {
@@ -121,17 +130,23 @@ async fn run(mode: lifecycle::Mode, args: Vec<String>) -> i32 {
     let capture = logs.as_mut().and_then(logs::Logs::take_capture);
 
     // Both modes end with the same shutdown flush.
-    let code = match mode {
-        lifecycle::Mode::Sidecar => lifecycle::run_sidecar().await,
+    let (code, run_error) = match mode {
+        lifecycle::Mode::Sidecar => (lifecycle::run_sidecar().await, None),
         lifecycle::Mode::InProcess => {
-            lifecycle::run_in_process(&args, lifecycle::listen_for_signals(), capture).await
+            lifecycle::run_in_process_with_error(&args, lifecycle::listen_for_signals(), capture)
+                .await
         }
     };
+    // Go submits the job span before it stops the trace agent.
+    if let (Some(job), Some(agent)) = (&job, &agent) {
+        job.submit(agent.port, run_error.as_deref().map(|e| (e, code)))
+            .await;
+    }
     if let Some(agent) = agent {
         agent.flush().await;
     }
     if let Some(metrics) = metrics {
-        metrics.shutdown().await;
+        metrics.shutdown(code).await;
     }
     // Go's metadata stop hook gets a 250 ms grace.
     if let Some(metadata) = metadata {

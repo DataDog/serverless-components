@@ -10,6 +10,7 @@ const AWS_LAMBDA_TAG_KEY: &str = "function_arn";
 
 // Metric tag values
 const GOOGLE_CLOUD_RUN_TAG_VALUE: &str = "cloudrun";
+const GOOGLE_CLOUD_RUN_JOBS_TAG_VALUE: &str = "cloudrunjobs";
 const AZURE_APP_SERVICES_TAG_VALUE: &str = "appservice";
 const AZURE_CONTAINER_APP_TAG_VALUE: &str = "containerapp";
 const AZURE_FUNCTIONS_TAG_VALUE: &str = "azurefunction";
@@ -111,6 +112,18 @@ impl Metric {
             OriginCategory::ContainerAppMetrics
         } else if has_tag_value(&tags, DD_ORIGIN_TAG_KEY, AZURE_FUNCTIONS_TAG_VALUE) {
             OriginCategory::AzureFunctionsMetrics
+        } else if has_tag_value(&tags, DD_ORIGIN_TAG_KEY, GOOGLE_CLOUD_RUN_JOBS_TAG_VALUE) {
+            // Go serverless-init gives Cloud Run jobs the Cloud Run enhanced source, but no
+            // custom or runtime source of their own: those get the generic serverless source
+            // (product only).
+            if matches!(service, OriginService::ServerlessEnhanced) {
+                OriginCategory::CloudRunMetrics
+            } else {
+                return Some(Origin {
+                    origin_product: OriginProduct::Serverless.into(),
+                    ..Default::default()
+                });
+            }
         } else {
             return None;
         };
@@ -235,6 +248,30 @@ mod tests {
             origin.origin_service,
             OriginService::ServerlessEnhanced as u32
         );
+    }
+
+    #[test]
+    fn test_find_metric_origin_cloudrunjobs() {
+        let tags = SortedTags::parse("origin:cloudrunjobs").unwrap();
+        // (name, (product, category, service))
+        let cases = [
+            ("gcp.run.job.enhanced.task.started", (1, 36, 473)),
+            ("gcp.run.container.enhanced.instance", (1, 36, 473)),
+            ("my.custom.metric", (1, 0, 0)),
+            ("runtime.go.num_goroutine", (1, 0, 0)),
+        ];
+        for (name, want) in cases {
+            let metric = Metric {
+                id: 0,
+                name: name.into(),
+                value: MetricValue::Gauge(1.0),
+                tags: Some(tags.clone()),
+                timestamp: 0,
+            };
+            let o = metric.find_origin(tags.clone()).unwrap();
+            let got = (o.origin_product, o.origin_category, o.origin_service);
+            assert_eq!(got, want, "{name}");
+        }
     }
 
     #[test]

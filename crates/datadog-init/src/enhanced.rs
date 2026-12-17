@@ -15,7 +15,7 @@ use tracing::{debug, error, warn};
 
 use crate::cgroup::{self, Cgroup};
 use crate::tags::MetricTags;
-use crate::workload::MetricNames;
+use crate::workload::{JOB_TASK_PREFIX, MetricNames};
 
 /// Go's enhanced-metrics collection interval.
 const COLLECT_INTERVAL: Duration = Duration::from_secs(3);
@@ -25,6 +25,9 @@ pub struct Enhanced {
     names: MetricNames,
     enhanced: Option<SortedTags>,
     legacy: Option<SortedTags>,
+    /// Cloud Run jobs: `task.ended` gets the enhanced tags plus `succeeded`.
+    ended: [Option<SortedTags>; 2],
+    started: Instant,
     collector: Option<(Arc<Mutex<Collector>>, JoinHandle<()>)>,
 }
 
@@ -32,7 +35,13 @@ impl Enhanced {
     /// Sends the start metrics and starts the collector. `handle` is an aggregator with no
     /// tags of its own. Like Go, the collector (usage included) doesn't start without cgroups.
     pub fn start(handle: AggregatorHandle, names: MetricNames, tags: &MetricTags) -> Enhanced {
+        let started = Instant::now();
         let enhanced = sorted_tags(&tags.enhanced);
+        let ended = ["true", "false"].map(|succeeded| {
+            let mut t = tags.enhanced.clone();
+            t.insert("succeeded".to_string(), succeeded.to_string());
+            sorted_tags(&t)
+        });
         let read = |p: &str| std::fs::read_to_string(p).ok();
         let collector = match Cgroup::detect(&read) {
             Some(cgroup) => {
@@ -59,6 +68,8 @@ impl Enhanced {
             names,
             enhanced,
             legacy: sorted_tags(&tags.dogstatsd),
+            ended,
+            started,
             collector,
         };
         e.send_distributions(&e.names.start);
@@ -66,12 +77,26 @@ impl Enhanced {
     }
 
     /// Sends the shutdown metrics, then the collector's last sample (Go's `Shutdown` then the
-    /// collector's `Stop`).
-    pub fn shutdown(&self) {
+    /// collector's `Stop`). `exit_code` is the app's, for the Cloud Run jobs task metrics.
+    pub fn shutdown(&self, exit_code: i32) {
         if let Some((_, task)) = &self.collector {
             task.abort();
         }
         self.send_distributions(&self.names.shutdown);
+        if self.names.job_task {
+            // Go's `CloudRunJobs.Shutdown`: whole milliseconds since start, then the outcome.
+            let ms = self.started.elapsed().as_millis() as f64;
+            let duration = format!("{JOB_TASK_PREFIX}duration");
+            send(
+                &self.handle,
+                &duration,
+                MetricValue::distribution(ms),
+                &self.enhanced,
+            );
+            let ended = &self.ended[usize::from(exit_code != 0)];
+            let name = format!("{JOB_TASK_PREFIX}ended");
+            send(&self.handle, &name, MetricValue::distribution(1.0), ended);
+        }
         if let Some((c, _)) = &self.collector
             && let Ok(mut c) = c.lock()
         {

@@ -38,11 +38,92 @@ const DD_ORIGIN_KEY: &str = "_dd.origin";
 /// Go serverless-init's span modifier. When the config has one, it replaces the
 /// `env_type` origin tags on the root span: every span gets `_dd.origin` = `origin` if it has
 /// none, the chunk gets `origin` if it has none, and every span gets `tags` (overwriting the
-/// tracer's values; a `_dd.origin` key in `tags` is ignored).
+/// tracer's values; a `_dd.origin` key in `tags` is ignored). With `job` (Cloud Run jobs),
+/// Go's reparenting modifier replaces the `_dd.origin` span step: see [`JobSpan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpanModifier {
     pub origin: String,
     pub tags: std::collections::HashMap<String, String>,
+    pub job: Option<Arc<JobSpan>>,
+}
+
+/// The name of Go serverless-init's Cloud Run jobs task span.
+pub const JOB_SPAN_NAME: &str = "gcp.run.job.task";
+const TRACE_ID_HIGH_KEY: &str = "_dd.p.tid";
+
+/// Go serverless-init's Cloud Run jobs span modifier (`CloudRunJobsSpanModifier.ModifySpanV1`).
+/// The job span adopts the trace ID of the first span seen (any span but the job span), and
+/// its high 64 bits (`_dd.p.tid`) when they come later. Root spans of that trace get the job
+/// span as parent; spans of other traces are left alone.
+#[derive(Debug, Default)]
+pub struct JobSpan {
+    pub span_id: u64,
+    trace: std::sync::Mutex<Option<JobTrace>>,
+}
+
+/// The trace ID the job span adopted: low 64 bits and the `_dd.p.tid` hex string.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobTrace {
+    pub low: u64,
+    pub high: Option<String>,
+}
+
+impl PartialEq for JobSpan {
+    fn eq(&self, other: &Self) -> bool {
+        self.span_id == other.span_id
+    }
+}
+impl Eq for JobSpan {}
+
+impl JobSpan {
+    pub fn new(span_id: u64) -> JobSpan {
+        JobSpan {
+            span_id,
+            trace: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The adopted trace ID, if a span was seen.
+    pub fn trace(&self) -> Option<JobTrace> {
+        self.trace.lock().ok().and_then(|t| t.clone())
+    }
+
+    /// The chunk's high trace ID bits are the first `_dd.p.tid` in it (Go's idx chunk keeps
+    /// them per chunk); zero counts as none.
+    pub fn reparent(&self, chunk: &mut pb::TraceChunk) {
+        let high = chunk
+            .spans
+            .iter()
+            .find_map(|s| s.meta.get(TRACE_ID_HIGH_KEY))
+            .filter(|h| u64::from_str_radix(h, 16).is_ok_and(|v| v != 0))
+            .cloned();
+        let Ok(mut adopted) = self.trace.lock() else {
+            return;
+        };
+        for span in chunk.spans.iter_mut() {
+            if span.name == JOB_SPAN_NAME {
+                continue;
+            }
+            let job = adopted.get_or_insert_with(|| JobTrace {
+                low: span.trace_id,
+                high: high.clone(),
+            });
+            if job.low != span.trace_id {
+                continue;
+            }
+            if let (Some(j), Some(h)) = (&job.high, &high)
+                && j != h
+            {
+                continue;
+            }
+            if job.high.is_none() {
+                job.high = high.clone();
+            }
+            if span.parent_id == 0 {
+                span.parent_id = self.span_id;
+            }
+        }
+    }
 }
 
 impl SpanModifier {
@@ -50,8 +131,11 @@ impl SpanModifier {
         if chunk.origin.is_empty() {
             chunk.origin = self.origin.clone();
         }
+        if let Some(job) = &self.job {
+            job.reparent(chunk);
+        }
         for span in chunk.spans.iter_mut() {
-            if span.meta.get(DD_ORIGIN_KEY).is_none_or(String::is_empty) {
+            if self.job.is_none() && span.meta.get(DD_ORIGIN_KEY).is_none_or(String::is_empty) {
                 span.meta
                     .insert(DD_ORIGIN_KEY.to_string(), self.origin.clone());
             }
@@ -687,8 +771,9 @@ mod tests {
         config::{Config, Tags},
         peer_tags::peer_tag_keys,
         trace_processor::{
-            self, MAX_IN_FLIGHT_ENQUEUES, TRACER_PAYLOAD_FUNCTION_TAGS_TAG_KEY, TraceProcessor,
-            encoded_size, split_oversized_payloads,
+            self, JOB_SPAN_NAME, JobSpan, MAX_IN_FLIGHT_ENQUEUES,
+            TRACER_PAYLOAD_FUNCTION_TAGS_TAG_KEY, TraceProcessor, encoded_size,
+            split_oversized_payloads,
         },
     };
     use datadog_agent_trace_sampler::{ErrorSamplerConfig, ErrorSamplerMode};
@@ -1872,6 +1957,7 @@ mod tests {
                 ("env".to_string(), "prod".to_string()),
                 ("_dd.origin".to_string(), "ignored".to_string()),
             ]),
+            job: None,
         };
         // (chunk origin, span meta) -> (chunk origin, span meta)
         type Meta<'a> = &'a [(&'a str, &'a str)];
@@ -1907,5 +1993,89 @@ mod tests {
             assert_eq!(chunk.origin, want_origin, "{meta:?}");
             assert_eq!(chunk.spans[0].meta, to_map(want_meta), "{meta:?}");
         }
+    }
+
+    #[test]
+    fn test_job_span_reparent() {
+        // Each span: (trace ID, span ID, parent ID, name, _dd.p.tid). Chunks are processed in
+        // order; want: each span's parent after, and the adopted trace.
+        type S<'a> = (u64, u64, u64, &'a str, &'a str);
+        let span = |(trace_id, span_id, parent_id, name, tid): S| {
+            let mut s = make_span(HashMap::new());
+            (s.trace_id, s.span_id, s.parent_id, s.name) =
+                (trace_id, span_id, parent_id, name.into());
+            if !tid.is_empty() {
+                s.meta.insert("_dd.p.tid".to_string(), tid.to_string());
+            }
+            s
+        };
+        type Case<'a> = (
+            &'a str,
+            Vec<Vec<S<'a>>>,
+            Vec<Vec<u64>>,
+            Option<(u64, Option<&'a str>)>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "first trace nested, child kept, second trace left alone",
+                vec![
+                    vec![(16, 16, 0, "a", ""), (16, 1601, 16, "b", "")],
+                    vec![(17, 17, 0, "a", "")],
+                ],
+                vec![vec![99, 16], vec![0]],
+                Some((16, None)),
+            ),
+            (
+                "job span skipped, not adopted from",
+                vec![vec![(5, 5, 0, JOB_SPAN_NAME, "")], vec![(7, 7, 0, "a", "")]],
+                vec![vec![0], vec![99]],
+                Some((7, None)),
+            ),
+            (
+                "64-bit first, upgraded by a later 128-bit chunk; other high bits left alone",
+                vec![
+                    vec![(8, 8, 0, "a", "")],
+                    vec![(8, 9, 0, "a", "00000000000000aa")],
+                    vec![(8, 10, 0, "a", "00000000000000bb")],
+                ],
+                vec![vec![99], vec![99], vec![0]],
+                Some((8, Some("00000000000000aa"))),
+            ),
+            ("nothing seen", vec![], vec![], None),
+        ];
+        for (name, chunks, want, want_trace) in cases {
+            let job = JobSpan::new(99);
+            let mut got = Vec::new();
+            for spans in chunks {
+                let mut chunk = make_chunk(spans.into_iter().map(span).collect());
+                job.reparent(&mut chunk);
+                got.push(chunk.spans.iter().map(|s| s.parent_id).collect::<Vec<_>>());
+            }
+            assert_eq!(got, want, "{name}");
+            let trace = job.trace().map(|t| (t.low, t.high));
+            assert_eq!(
+                trace,
+                want_trace.map(|(l, h)| (l, h.map(String::from))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_span_modifier_job_skips_origin_meta() {
+        // Go's jobs modifier replaces the default one: no _dd.origin span meta, tags still set.
+        let modifier = trace_processor::SpanModifier {
+            origin: "cloudrunjobs".to_string(),
+            tags: HashMap::from([("env".to_string(), "prod".to_string())]),
+            job: Some(Arc::new(JobSpan::new(99))),
+        };
+        let mut chunk = make_chunk(vec![make_span(HashMap::new())]);
+        modifier.modify(&mut chunk);
+        assert_eq!(chunk.origin, "cloudrunjobs");
+        assert_eq!(
+            chunk.spans[0].meta,
+            HashMap::from([("env".to_string(), "prod".to_string())])
+        );
+        assert_eq!(chunk.spans[0].parent_id, 99);
     }
 }

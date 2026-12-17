@@ -14,7 +14,10 @@ pub enum Workload {
         function: bool,
         gcp: GcpMetadata,
     },
-    CloudRunJob,
+    /// `gcp` is filled in by `resolve_gcp`, as for Cloud Run.
+    CloudRunJob {
+        gcp: GcpMetadata,
+    },
     ContainerApp {
         name: String,
     },
@@ -31,7 +34,12 @@ pub struct MetricNames {
     pub usage: String,
     pub cpu_usage: String,
     pub cpu_limit: String,
+    /// Cloud Run jobs: at shutdown, send `task.duration` and `task.ended` (`JOB_TASK_PREFIX`).
+    pub job_task: bool,
 }
+
+/// Go's Cloud Run jobs task metrics: `started`, `duration` (ms) and `ended`.
+pub const JOB_TASK_PREFIX: &str = "gcp.run.job.enhanced.task.";
 
 impl Workload {
     /// Detects the workload from a variable lookup. Like Go's `GetCloudServiceType`, the first
@@ -46,7 +54,9 @@ impl Workload {
                 gcp: GcpMetadata::default(),
             }
         } else if set("CLOUD_RUN_JOB") {
-            Workload::CloudRunJob
+            Workload::CloudRunJob {
+                gcp: GcpMetadata::default(),
+            }
         } else if let Some(name) = get("CONTAINER_APP_NAME") {
             Workload::ContainerApp { name }
         } else if set("WEBSITE_STACK") {
@@ -56,9 +66,10 @@ impl Workload {
         }
     }
 
-    /// Looks up the GCP metadata for Cloud Run, once, as Go's first `GetTags` does.
+    /// Looks up the GCP metadata for Cloud Run and Cloud Run jobs, once, as Go's first
+    /// `GetTags` does.
     pub async fn resolve_gcp(&mut self, base: &str) {
-        if let Workload::CloudRun { gcp, .. } = self {
+        if let Workload::CloudRun { gcp, .. } | Workload::CloudRunJob { gcp } = self {
             *gcp = crate::gcp::fetch(base).await;
         }
     }
@@ -74,7 +85,7 @@ impl Workload {
     pub fn default_logs_source(&self) -> &'static str {
         match self {
             Workload::MicroVm => "lambdamicrovm",
-            Workload::CloudRun { .. } | Workload::CloudRunJob => "cloudrun",
+            Workload::CloudRun { .. } | Workload::CloudRunJob { .. } => "cloudrun",
             Workload::ContainerApp { .. } => "containerapp",
             Workload::AppService => "appservice",
             Workload::Local => "unknown",
@@ -87,7 +98,7 @@ impl Workload {
         let (prefix, legacy, suffix) = match self {
             Workload::MicroVm => ("aws.lambda.microvm.", None, "instance"),
             Workload::CloudRun { .. } => ("gcp.run.container.", Some("gcp.run."), "instance"),
-            Workload::CloudRunJob => ("gcp.run.container.", None, "instance"),
+            Workload::CloudRunJob { .. } => ("gcp.run.container.", None, "instance"),
             Workload::ContainerApp { .. } => (
                 "azure.app_containerapps.",
                 Some("azure.containerapp."),
@@ -96,8 +107,8 @@ impl Workload {
             Workload::AppService => ("azure.app_services.", Some("azure.appservice."), "instance"),
             Workload::Local => ("datadog.serverless_agent.", None, "instance"),
         };
-        // Jobs send their own task metrics (not built yet); MicroVM sends none.
-        let start_shutdown = !matches!(self, Workload::MicroVm | Workload::CloudRunJob);
+        // Jobs send their own task metrics; MicroVM sends none.
+        let start_shutdown = !matches!(self, Workload::MicroVm | Workload::CloudRunJob { .. });
         let both = |metric: &str| {
             let mut names = Vec::new();
             if start_shutdown {
@@ -106,9 +117,15 @@ impl Workload {
             }
             names
         };
+        let job = matches!(self, Workload::CloudRunJob { .. });
         MetricNames {
-            start: both("cold_start"),
+            start: if job {
+                vec![format!("{JOB_TASK_PREFIX}started")]
+            } else {
+                both("cold_start")
+            },
             shutdown: both("shutdown"),
+            job_task: job,
             usage: format!("{prefix}enhanced.{suffix}"),
             cpu_usage: format!("{prefix}enhanced.cpu.usage"),
             cpu_limit: format!("{prefix}enhanced.cpu.limit"),
@@ -167,7 +184,7 @@ mod tests {
                 function: false, ..
             } => "cloud_run",
             Workload::CloudRun { function: true, .. } => "cloud_run_function",
-            Workload::CloudRunJob => "cloud_run_job",
+            Workload::CloudRunJob { .. } => "cloud_run_job",
             Workload::ContainerApp { .. } => "container_app",
             Workload::AppService => "app_service",
             Workload::Local => "local",
@@ -285,8 +302,10 @@ mod tests {
                 "lambdamicrovm",
             ),
             (
-                Workload::CloudRunJob,
-                &[],
+                Workload::CloudRunJob {
+                    gcp: GcpMetadata::default(),
+                },
+                &["gcp.run.job.enhanced.task.started"],
                 &[],
                 "gcp.run.container.enhanced.instance",
                 "cloudrun",

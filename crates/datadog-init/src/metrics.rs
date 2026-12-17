@@ -143,10 +143,10 @@ impl Metrics {
         })
     }
 
-    /// Sends the agent's shutdown metrics, then every metric.
-    pub async fn shutdown(&self) {
+    /// Sends the agent's shutdown metrics (`exit_code` is the app's), then every metric.
+    pub async fn shutdown(&self, exit_code: i32) {
         if let Some(e) = &self.enhanced {
-            e.shutdown();
+            e.shutdown(exit_code);
         }
         self.flush().await;
     }

@@ -114,7 +114,7 @@ impl MetricTags {
 }
 
 /// Go's `GetEnhancedMetricTags`: the workload's base set and usage set, built from its cloud
-/// tags, with missing values as `unknown`. Cloud Run jobs and MicroVM are not built yet.
+/// tags, with missing values as `unknown`. MicroVM is not built yet.
 fn enhanced_sets(
     workload: &Workload,
     cloud: &HashMap<String, String>,
@@ -142,6 +142,15 @@ fn enhanced_sets(
                 ("project_id", "project_id"),
                 ("revision_name", "revision_name"),
                 ("service_name", "service_name"),
+            ],
+            ("instance", "container_id"),
+        ),
+        Workload::CloudRunJob { .. } => (
+            &[
+                ("job_name", "job_name"),
+                ("location", "location"),
+                ("origin", "origin"),
+                ("project_id", "project_id"),
             ],
             ("instance", "container_id"),
         ),
@@ -203,20 +212,21 @@ pub fn origin(workload: &Workload) -> &'static str {
     match workload {
         Workload::MicroVm => "lambdamicrovm",
         Workload::CloudRun { .. } => "cloudrun",
-        Workload::CloudRunJob => "cloudrunjobs",
+        Workload::CloudRunJob { .. } => "cloudrunjobs",
         Workload::ContainerApp { .. } => "containerapp",
         Workload::AppService => "appservice",
         Workload::Local => "local",
     }
 }
 
-/// The workload's own tags. Cloud Run jobs and MicroVM are not built yet.
+/// The workload's own tags. MicroVM is not built yet.
 fn cloud_tags(
     workload: &Workload,
     get: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     match workload {
         Workload::CloudRun { function, gcp } => cloud_run_tags(*function, gcp, get),
+        Workload::CloudRunJob { gcp } => cloud_run_job_tags(gcp, get),
         Workload::ContainerApp { .. } => container_app_tags(get),
         Workload::AppService => app_service_tags(get),
         _ => HashMap::new(),
@@ -355,6 +365,52 @@ pub(crate) fn cloud_run_tags(
         }
     } else if let Some(id) = service_id {
         tags.insert("gcr.resource_name".to_string(), id);
+    }
+    tags
+}
+
+/// Go's `CloudRunJobs.GetTags`: the metadata values bare and with the `gcrj.` prefix, the job
+/// name bare and prefixed, the execution and task values prefixed only, each when not empty, and
+/// the job's resource name when all of its parts are known.
+pub(crate) fn cloud_run_job_tags(
+    gcp: &GcpMetadata,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    let var = |k: &str| get(k).filter(|v| !v.is_empty());
+    let mut tags: HashMap<String, String> = [
+        ("origin".to_string(), "cloudrunjobs".to_string()),
+        ("_dd.origin".to_string(), "cloudrunjobs".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let bare_and_prefixed = [
+        ("container_id", gcp.container_id.clone()),
+        ("location", gcp.location.clone()),
+        ("project_id", gcp.project_id.clone()),
+        ("job_name", var("CLOUD_RUN_JOB")),
+    ];
+    for (key, value) in bare_and_prefixed {
+        if let Some(v) = value {
+            tags.insert(key.to_string(), v.clone());
+            tags.insert(format!("gcrj.{key}"), v);
+        }
+    }
+    let prefixed = [
+        ("execution_name", "CLOUD_RUN_EXECUTION"),
+        ("task_index", "CLOUD_RUN_TASK_INDEX"),
+        ("task_attempt", "CLOUD_RUN_TASK_ATTEMPT"),
+        ("task_count", "CLOUD_RUN_TASK_COUNT"),
+    ];
+    for (key, name) in prefixed {
+        if let Some(v) = var(name) {
+            tags.insert(format!("gcrj.{key}"), v);
+        }
+    }
+    if let (Some(p), Some(l), Some(j)) = (&gcp.project_id, &gcp.location, var("CLOUD_RUN_JOB")) {
+        tags.insert(
+            "gcrj.resource_name".to_string(),
+            format!("projects/{p}/locations/{l}/jobs/{j}"),
+        );
     }
     tags
 }
@@ -511,6 +567,84 @@ mod tests {
                 ("gcr.service_name", "Svc"),
             ])
         );
+    }
+
+    #[test]
+    fn cloud_run_job_tags() {
+        let gcp = GcpMetadata {
+            container_id: Some("id1".to_string()),
+            location: Some("us-east1".to_string()),
+            project_id: Some("proj".to_string()),
+        };
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let all: Env = &[
+            ("CLOUD_RUN_JOB", "Job"),
+            ("CLOUD_RUN_EXECUTION", "Job-x1"),
+            ("CLOUD_RUN_TASK_INDEX", "0"),
+            ("CLOUD_RUN_TASK_ATTEMPT", ""),
+            ("CLOUD_RUN_TASK_COUNT", "2"),
+        ];
+        let origin = [("origin", "cloudrunjobs"), ("_dd.origin", "cloudrunjobs")];
+        let mut want = map(&origin);
+        want.extend(map(&[
+            ("container_id", "id1"),
+            ("gcrj.container_id", "id1"),
+            ("location", "us-east1"),
+            ("gcrj.location", "us-east1"),
+            ("project_id", "proj"),
+            ("gcrj.project_id", "proj"),
+            ("job_name", "Job"),
+            ("gcrj.job_name", "Job"),
+            ("gcrj.execution_name", "Job-x1"),
+            ("gcrj.task_index", "0"),
+            ("gcrj.task_count", "2"),
+            (
+                "gcrj.resource_name",
+                "projects/proj/locations/us-east1/jobs/Job",
+            ),
+        ]));
+        // (metadata, env) -> tags; the empty attempt is left out.
+        let cases: [(&GcpMetadata, Env, BTreeMap<String, String>); 3] = [
+            (&gcp, all, want),
+            // An empty job name: no job tags and no resource name.
+            (
+                &gcp,
+                &[("CLOUD_RUN_JOB", "")],
+                map(&[
+                    origin[0],
+                    origin[1],
+                    ("container_id", "id1"),
+                    ("gcrj.container_id", "id1"),
+                    ("location", "us-east1"),
+                    ("gcrj.location", "us-east1"),
+                    ("project_id", "proj"),
+                    ("gcrj.project_id", "proj"),
+                ]),
+            ),
+            // No metadata: no metadata tags and no resource name.
+            (
+                &GcpMetadata::default(),
+                &[("CLOUD_RUN_JOB", "Job")],
+                map(&[
+                    origin[0],
+                    origin[1],
+                    ("job_name", "Job"),
+                    ("gcrj.job_name", "Job"),
+                ]),
+            ),
+        ];
+        for (gcp, env, want) in cases {
+            assert_eq!(
+                sorted(super::cloud_run_job_tags(gcp, lookup(env))),
+                want,
+                "{env:?}"
+            );
+        }
     }
 
     #[test]
