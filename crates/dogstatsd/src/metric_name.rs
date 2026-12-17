@@ -41,6 +41,22 @@ pub struct MetricNameRules {
     /// Normalized filter list entries: whole names, or prefixes with `match_prefix`.
     filter: Vec<String>,
     match_prefix: bool,
+    /// Normalized `metric_filterlist_prefix` prefixes.
+    rule_prefixes: Vec<String>,
+    /// Exceptions pooled from every rule, as Go does: normalized prefixes and whole names.
+    except_prefix: Vec<String>,
+    except_exact: Vec<String>,
+}
+
+/// One `metric_filterlist_prefix` entry: names starting with `prefix` are dropped, except
+/// those starting with an `except_prefix` entry or equal to an `except_exact` entry. A missing
+/// `prefix` is empty and matches every name.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct PrefixRule {
+    pub prefix: String,
+    pub except_prefix: Vec<String>,
+    pub except_exact: Vec<String>,
 }
 
 impl MetricNameRules {
@@ -71,7 +87,28 @@ impl MetricNameRules {
             namespace_exclusions,
             filter,
             match_prefix,
+            ..Default::default()
         }
+    }
+
+    /// Adds `metric_filterlist_prefix` rules. Entries that no stored name can match are
+    /// dropped, as Go's `NormalizePrefixRules` does.
+    #[must_use]
+    pub fn with_prefix_rules(mut self, rules: &[PrefixRule]) -> Self {
+        for rule in rules {
+            let Some(prefix) = normalize_prefix(&rule.prefix) else {
+                continue;
+            };
+            self.rule_prefixes.push(prefix);
+            self.except_exact
+                .extend(rule.except_exact.iter().filter_map(|e| normalize(e)));
+            self.except_prefix.extend(
+                rule.except_prefix
+                    .iter()
+                    .filter_map(|e| normalize_prefix(e)),
+            );
+        }
+        self
     }
 
     /// The name to send, or `None` when the filter list drops it.
@@ -94,17 +131,22 @@ impl MetricNameRules {
     }
 
     fn filtered(&self, name: &str) -> bool {
-        if self.filter.is_empty() {
+        if self.filter.is_empty() && self.rule_prefixes.is_empty() {
             return false;
         }
         let Some(key) = normalize(name) else {
             return false;
         };
-        if self.match_prefix {
-            self.filter.iter().any(|p| key.starts_with(p.as_str()))
+        let starts = |list: &[String]| list.iter().any(|p| key.starts_with(p.as_str()));
+        let listed = if self.match_prefix {
+            starts(&self.filter)
         } else {
             self.filter.contains(&key)
-        }
+        };
+        listed
+            || (starts(&self.rule_prefixes)
+                && !starts(&self.except_prefix)
+                && !self.except_exact.contains(&key))
     }
 }
 
@@ -183,6 +225,41 @@ mod tests {
         for (prefix, want) in prefixes {
             assert_eq!(normalize_prefix(prefix).as_deref(), want, "{prefix}");
         }
+    }
+
+    #[test]
+    fn prefix_rules_follow_go() {
+        let rule = |prefix: &str, except_prefix: &[&str], except_exact: &[&str]| PrefixRule {
+            prefix: prefix.to_string(),
+            except_prefix: except_prefix.iter().map(|s| s.to_string()).collect(),
+            except_exact: except_exact.iter().map(|s| s.to_string()).collect(),
+        };
+        let rules = [
+            rule("a.", &["a.keep"], &["a.exact"]),
+            // Exceptions apply to every rule, but a dropped rule's exceptions go with it.
+            rule("b.", &["b.a"], &[]),
+            rule("123.", &["b.kept"], &[]),
+        ];
+        let names = MetricNameRules::new("", vec![], &[], false).with_prefix_rules(&rules);
+        // (name, dropped)
+        let cases = [
+            ("a.x", true),
+            ("a.keep.x", false),
+            ("a.exact", false),
+            ("a.exact.x", true),
+            ("a-x", false),
+            ("b.x", true),
+            ("b.a.x", false),
+            ("a.b.a", true),
+            ("b.kept", true),
+            ("c.x", false),
+        ];
+        for (name, dropped) in cases {
+            assert_eq!(names.apply(name).is_none(), dropped, "{name}");
+        }
+        let all =
+            MetricNameRules::new("", vec![], &[], false).with_prefix_rules(&[rule("", &[], &[])]);
+        assert_eq!(all.apply("x"), None);
     }
 
     #[test]

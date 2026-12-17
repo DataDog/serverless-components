@@ -57,6 +57,9 @@ pub(crate) struct Metric {
     /// The kind of metric
     pub(crate) kind: DdMetricKind,
     pub(crate) tags: Vec<String>,
+    /// The Go Agent's source type, e.g. `System` on its own heartbeat
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_type_name: Option<&'static str>,
     /// Optional metadata associated with the metric
     pub(crate) metadata: Option<Metadata>,
 }
@@ -94,10 +97,45 @@ impl Series {
     pub fn is_empty(&self) -> bool {
         self.series.is_empty()
     }
+
+    /// Moves `other`'s metrics into this batch.
+    pub fn extend(&mut self, other: Series) {
+        self.series.extend(other.series);
+    }
+
+    /// One gauge point as the Go Agent's aggregator adds its own `datadog.agent.running`:
+    /// stamped `timestamp`, with a source type and an origin that has only a product.
+    #[must_use]
+    pub fn agent_gauge(
+        metric: &'static str,
+        value: f64,
+        timestamp: u64,
+        tags: Vec<String>,
+        source_type_name: &'static str,
+        origin_product: u32,
+    ) -> Series {
+        Series {
+            series: vec![Metric {
+                metric,
+                points: [Point { timestamp, value }],
+                resources: Vec::new(),
+                kind: DdMetricKind::Gauge,
+                tags,
+                source_type_name: Some(source_type_name),
+                metadata: Some(Metadata {
+                    origin: Some(Origin {
+                        origin_product,
+                        origin_sub_product: 0,
+                        origin_product_detail: 0,
+                    }),
+                }),
+            }],
+        }
+    }
 }
 
-/// Length of an aggregation bucket, in seconds. Counts are sent as rates over it.
-const BUCKET_SECS: i64 = 10;
+/// Counts are sent as rates over a bucket.
+use crate::constants::BUCKET_SECS;
 
 impl Series {
     /// Encodes the series as the Go Agent does (see `SeriesFormat::Protobuf`).
@@ -111,6 +149,9 @@ impl Series {
             let mut s = MetricSeries::new();
             s.metric = m.metric.to_string();
             s.tags = m.tags.clone();
+            if let Some(source_type_name) = m.source_type_name {
+                s.source_type_name = source_type_name.to_string();
+            }
             let (kind, divisor, interval) = match m.kind {
                 DdMetricKind::Count => (MetricType::RATE, BUCKET_SECS as f64, BUCKET_SECS),
                 DdMetricKind::Gauge => (MetricType::GAUGE, 1.0, 0),
@@ -172,6 +213,7 @@ mod tests {
                     resources: vec![],
                     kind,
                     tags: vec!["a:b".to_string()],
+                    source_type_name: None,
                     metadata: None,
                 }],
             };

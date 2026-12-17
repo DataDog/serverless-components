@@ -1,7 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::aggregator::Aggregator;
+use crate::aggregator::{Aggregator, AggregatorOptions};
 use crate::datadog::Series;
 use crate::metric::{Metric, SortedTags};
 use datadog_protos::metrics::SketchPayload;
@@ -15,6 +15,15 @@ pub enum AggregatorCommand {
     Flush(oneshot::Sender<FlushResponse>),
     /// Flushes only the buckets that have ended.
     FlushClosedBuckets(oneshot::Sender<FlushResponse>),
+    /// `Flush` (or `FlushClosedBuckets` with `closed_only`), with the buckets that hold series
+    /// in aggregators sharing Go's time sampler with this one (`Aggregator::consume_metrics_with`).
+    FlushWith {
+        closed_only: bool,
+        other_buckets: Vec<i64>,
+        response_tx: oneshot::Sender<FlushResponse>,
+    },
+    /// The buckets that hold series.
+    SeriesBuckets(oneshot::Sender<Vec<i64>>),
     GetEntryById {
         name: Ustr,
         tags: Option<SortedTags>,
@@ -65,6 +74,36 @@ impl AggregatorHandle {
             .map_err(|e| format!("Failed to receive flush response: {e}"))
     }
 
+    /// See `AggregatorCommand::FlushWith`.
+    pub async fn flush_with(
+        &self,
+        closed_only: bool,
+        other_buckets: Vec<i64>,
+    ) -> Result<FlushResponse, String> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(AggregatorCommand::FlushWith {
+                closed_only,
+                other_buckets,
+                response_tx,
+            })
+            .map_err(|e| format!("Failed to send flush command: {e}"))?;
+        response_rx
+            .await
+            .map_err(|e| format!("Failed to receive flush response: {e}"))
+    }
+
+    /// The buckets that hold series.
+    pub async fn series_buckets(&self) -> Result<Vec<i64>, String> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.tx
+            .send(AggregatorCommand::SeriesBuckets(response_tx))
+            .map_err(|e| format!("Failed to send buckets command: {e}"))?;
+        response_rx
+            .await
+            .map_err(|e| format!("Failed to receive buckets response: {e}"))
+    }
+
     pub async fn get_entry_by_id(
         &self,
         name: Ustr,
@@ -101,8 +140,17 @@ impl AggregatorService {
         tags: SortedTags,
         max_context: usize,
     ) -> Result<(Self, AggregatorHandle), crate::errors::Creation> {
+        Self::with_options(tags, max_context, AggregatorOptions::default())
+    }
+
+    /// Like `new`, with opt-in Go Agent behaviors.
+    pub fn with_options(
+        tags: SortedTags,
+        max_context: usize,
+        options: AggregatorOptions,
+    ) -> Result<(Self, AggregatorHandle), crate::errors::Creation> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let aggregator = Aggregator::new(tags, max_context)?;
+        let aggregator = Aggregator::new(tags, max_context)?.with_options(options);
 
         let service = Self { aggregator, rx };
 
@@ -154,6 +202,36 @@ impl AggregatorService {
                     };
                     if response_tx.send(response).is_err() {
                         error!("Failed to send flush response - receiver dropped");
+                    }
+                }
+
+                AggregatorCommand::FlushWith {
+                    closed_only,
+                    other_buckets,
+                    response_tx,
+                } => {
+                    let response = if closed_only {
+                        let current = crate::metric::timestamp_to_bucket(i64::MAX);
+                        FlushResponse {
+                            series: self
+                                .aggregator
+                                .consume_metrics_before_with(current, &other_buckets),
+                            distributions: self.aggregator.consume_distributions_before(current),
+                        }
+                    } else {
+                        FlushResponse {
+                            series: self.aggregator.consume_metrics_with(&other_buckets),
+                            distributions: self.aggregator.consume_distributions(),
+                        }
+                    };
+                    if response_tx.send(response).is_err() {
+                        error!("Failed to send flush response - receiver dropped");
+                    }
+                }
+
+                AggregatorCommand::SeriesBuckets(response_tx) => {
+                    if response_tx.send(self.aggregator.series_buckets()).is_err() {
+                        error!("Failed to send buckets response - receiver dropped");
                     }
                 }
 

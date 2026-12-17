@@ -70,6 +70,18 @@ struct MessageRules {
     histograms_and_sets: bool,
     drop_host_tag: bool,
     metric_names: Option<MetricNameRules>,
+    go: GoMessageOptions,
+}
+
+/// Opt-in Go Agent DogStatsD settings, set with `DogStatsD::with_go_options`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GoMessageOptions {
+    /// `dogstatsd_eol_required` with `udp`: a UDP packet's last message is dropped unless a
+    /// newline ends it.
+    pub eol_required_udp: bool,
+    /// `histogram_copy_to_distribution(_prefix)`: each histogram and timing sample is also
+    /// sent as a distribution named with this prefix.
+    pub histogram_copy_prefix: Option<String>,
 }
 
 /// Represents the source of a DogStatsD message. Varies by transport method.
@@ -321,6 +333,7 @@ impl DogStatsD {
                 histograms_and_sets: config.histograms_and_sets,
                 drop_host_tag: config.drop_host_tag,
                 metric_names: config.metric_names.clone(),
+                go: GoMessageOptions::default(),
             },
             buf_size,
             queue_size,
@@ -342,6 +355,13 @@ impl DogStatsD {
     ///
     /// With a Windows named pipe, the pipe server and the UDP reader each feed the queue from
     /// their own task. See `spin_named_pipe`.
+    /// Turns on opt-in Go Agent DogStatsD settings.
+    #[must_use]
+    pub fn with_go_options(mut self, go: GoMessageOptions) -> Self {
+        self.rules.go = go;
+        self
+    }
+
     pub async fn spin(self) {
         let DogStatsD {
             cancel_token,
@@ -607,7 +627,13 @@ fn process_packet(
         }
     };
     trace!("Received message: {} from {}", msgs, src);
-    let statsd_metric_strings: Vec<&str> = msgs.split('\n').collect();
+    let mut statsd_metric_strings: Vec<&str> = msgs.split('\n').collect();
+    if rules.go.eol_required_udp
+        && matches!(src, MessageSource::Network(_))
+        && !msgs.ends_with('\n')
+    {
+        statsd_metric_strings.pop();
+    }
     let metric_count_in_packet = statsd_metric_strings
         .iter()
         .filter(|m| !m.is_empty())
@@ -753,6 +779,24 @@ where
                 prepend_namespace(ns, &mut metric);
             }
             Some(metric)
+        })
+        .flat_map(|metric| {
+            let copy = match (&rules.go.histogram_copy_prefix, &metric.value) {
+                (Some(prefix), crate::metric::MetricValue::Histogram(samples)) => {
+                    let name = ustr::Ustr::from(&format!("{prefix}{}", metric.name));
+                    Some(Metric {
+                        name,
+                        value: crate::metric::MetricValue::Distribution(
+                            crate::metric::histogram_sketch(samples),
+                        ),
+                        tags: metric.tags.clone(),
+                        id: id(name, &metric.tags, metric.timestamp),
+                        timestamp: metric.timestamp,
+                    })
+                }
+                _ => None,
+            };
+            std::iter::once(metric).chain(copy)
         })
         .collect();
     if !all_valid_metrics.is_empty() {
@@ -1231,6 +1275,38 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
             ("ns.h.median".to_string(), kv.clone()),
         ];
         assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn test_dogstatsd_go_options() {
+        let rules = MessageRules {
+            histograms_and_sets: true,
+            go: GoMessageOptions {
+                eol_required_udp: true,
+                histogram_copy_prefix: Some("copy.".to_string()),
+            },
+            ..MessageRules::default()
+        };
+        let response =
+            consume_with_rules("h:5|h|@0.5\nms:2|ms\ng:1|g\nunterminated:1|g", rules).await;
+        let mut series: Vec<String> = response.series[0]
+            .series
+            .iter()
+            .map(|m| m.metric.to_string())
+            .filter(|n| !n.starts_with("h.") && !n.starts_with("ms."))
+            .collect();
+        series.sort();
+        assert_eq!(series, vec!["g".to_string()]);
+        let mut copies: Vec<(String, u64)> = response.distributions[0]
+            .sketches
+            .iter()
+            .map(|s| (s.metric.clone(), s.dogsketches[0].cnt as u64))
+            .collect();
+        copies.sort();
+        assert_eq!(
+            copies,
+            vec![("copy.h".to_string(), 2), ("copy.ms".to_string(), 1)]
+        );
     }
 
     #[tokio::test]

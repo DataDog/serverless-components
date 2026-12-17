@@ -17,3 +17,6 @@ pub(crate) const MAX_SIZE_BYTES_SINGLE_METRIC: u64 = 5 * MB;
 pub(crate) const MAX_ENTRIES_SKETCH_METRIC: usize = 1_000;
 
 pub(crate) const MAX_SIZE_SKETCH_METRIC: u64 = 62 * MB;
+
+/// Length of an aggregation bucket, in seconds.
+pub(crate) const BUCKET_SECS: i64 = 10;

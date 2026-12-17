@@ -415,6 +415,20 @@ fn parse_values(values: &str) -> Result<Vec<f64>, ParseError> {
     Ok(vals)
 }
 
+/// The distribution a histogram's `(value, weight)` samples would have made, for the Go Agent's
+/// `histogram_copy_to_distribution`. Samples from one packet share one weight.
+pub(crate) fn histogram_sketch(samples: &[(f64, f64)]) -> DDSketch {
+    let vals: Vec<f64> = samples.iter().map(|(v, _)| *v).collect();
+    match samples.first() {
+        Some((_, w)) if *w != 1.0 => weighted_sketch(&vals, *w),
+        _ => {
+            let mut sketch = DDSketch::default();
+            sketch.insert_many(&vals);
+            sketch
+        }
+    }
+}
+
 /// Builds a sketch where each value stands for `weight` values. The bins and the count use the
 /// truncated weight, and the sum uses the exact weight.
 fn weighted_sketch(vals: &[f64], weight: f64) -> DDSketch {

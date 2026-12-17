@@ -3,6 +3,9 @@
 
 //! The aggregation of metrics.
 
+use crate::aggregator::options::{
+    AggregatorOptions, CONTEXT_EXPIRY_SECS, COUNTER_EXPIRY_SECS, HistogramConfig,
+};
 use crate::constants;
 use crate::datadog::{
     self, Metadata as MetadataToShip, Metric as MetricToShip, Origin as OriginToShip, Series,
@@ -69,6 +72,11 @@ pub struct Aggregator {
     max_batch_entries_sketch_metric: usize,
     max_batch_bytes_sketch_metric: u64,
     max_context: usize,
+    options: AggregatorOptions,
+    /// With `count_zeros`: each count context and the bucket of its last sample.
+    counters: std::collections::HashMap<u64, (Ustr, Option<SortedTags>, i64)>,
+    /// With `count_zeros`: the current bucket at the last flush.
+    last_cutoff: i64,
 }
 
 impl Aggregator {
@@ -92,7 +100,17 @@ impl Aggregator {
             max_batch_entries_sketch_metric: constants::MAX_ENTRIES_SKETCH_METRIC,
             max_batch_bytes_sketch_metric: constants::MAX_SIZE_SKETCH_METRIC,
             max_context,
+            options: AggregatorOptions::default(),
+            counters: std::collections::HashMap::new(),
+            last_cutoff: 0,
         })
+    }
+
+    /// Turns on opt-in Go Agent behaviors.
+    #[must_use]
+    pub fn with_options(mut self, options: AggregatorOptions) -> Self {
+        self.options = options;
+        self
     }
 
     /// Insert a `Metric` into the `Aggregator` at the current interval
@@ -102,6 +120,14 @@ impl Aggregator {
     /// Function will return overflow error if more than
     /// `min(constants::MAX_CONTEXTS, CONTEXTS)` is exceeded.
     pub fn insert(&mut self, metric: Metric) -> Result<(), errors::Insert> {
+        if self.options.count_zeros && matches!(metric.value, MetricValue::Count(_)) {
+            // Go tracks the last time a context was seen; the context has no timestamp.
+            let context = metric::id(metric.name, &metric.tags, 0);
+            self.counters.insert(
+                context,
+                (metric.name, metric.tags.clone(), metric.timestamp),
+            );
+        }
         let id = metric::id(metric.name, &metric.tags, metric.timestamp);
         let len = self.map.len();
 
@@ -135,7 +161,9 @@ impl Aggregator {
             .map
             .iter()
             .filter_map(|entry| match entry.value {
-                MetricValue::Distribution(_) => build_sketch(entry, self.tags.clone()),
+                MetricValue::Distribution(_) => {
+                    build_sketch(entry, self.tags.clone(), &self.options)
+                }
                 _ => None,
             })
             .collect();
@@ -160,10 +188,11 @@ impl Aggregator {
         let mut batched_payloads = Vec::new();
         let mut sketch_payload = SketchPayload::new();
         let mut this_batch_size = 0u64;
+        let options = &self.options;
         for sketch in self
             .map
             .extract_if(|entry| matches!(entry.value, MetricValue::Distribution(_)) && take(entry))
-            .filter_map(|entry| build_sketch(&entry, self.tags.clone()))
+            .filter_map(|entry| build_sketch(&entry, self.tags.clone(), options))
         {
             let next_chunk_size = sketch.compute_size();
 
@@ -200,7 +229,7 @@ impl Aggregator {
             .iter()
             .flat_map(|entry| match entry.value {
                 MetricValue::Distribution(_) => Vec::new(),
-                _ => build_metrics(entry, self.tags.clone()),
+                _ => build_metrics(entry, self.tags.clone(), &self.options),
             })
             .for_each(|metric| series_payload.series.push(metric));
         series_payload
@@ -208,13 +237,106 @@ impl Aggregator {
 
     #[must_use]
     pub fn consume_metrics(&mut self) -> Vec<Series> {
+        self.consume_metrics_with(&[])
+    }
+
+    /// Like `consume_metrics`, for an aggregator that shares Go's time sampler with others:
+    /// `other_buckets` are the buckets that hold series elsewhere (see `add_counter_zeros`).
+    #[must_use]
+    pub fn consume_metrics_with(&mut self, other_buckets: &[i64]) -> Vec<Series> {
+        let cutoff = metric::timestamp_to_bucket(i64::MAX);
+        self.add_counter_zeros(cutoff, |_| true, other_buckets);
         self.consume_metrics_where(|_| true)
     }
 
     /// Consumes the series of buckets that start before `bucket`.
     #[must_use]
     pub fn consume_metrics_before(&mut self, bucket: i64) -> Vec<Series> {
+        self.consume_metrics_before_with(bucket, &[])
+    }
+
+    /// Like `consume_metrics_before`, with `other_buckets` as in `consume_metrics_with`.
+    #[must_use]
+    pub fn consume_metrics_before_with(
+        &mut self,
+        bucket: i64,
+        other_buckets: &[i64],
+    ) -> Vec<Series> {
+        self.add_counter_zeros(bucket, |ts| ts < bucket, other_buckets);
         self.consume_metrics_where(|m| m.timestamp < bucket)
+    }
+
+    /// The buckets that hold series (not distributions).
+    #[must_use]
+    pub fn series_buckets(&self) -> Vec<i64> {
+        let mut buckets: Vec<i64> = self
+            .map
+            .iter()
+            .filter(|m| !matches!(m.value, MetricValue::Distribution(_)))
+            .map(|m| m.timestamp)
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        buckets
+    }
+
+    /// Go's `TimeSampler.flushSeries` counter zeros, with `cutoff` the current bucket: every
+    /// flushed bucket that holds a series (here or in `other_buckets`) gets a 0 for each count
+    /// seen in the last `COUNTER_EXPIRY_SECS`. When no bucket holds a series at all, a bucket
+    /// that closed since the last flush gets them.
+    fn add_counter_zeros(
+        &mut self,
+        cutoff: i64,
+        flushed: impl Fn(i64) -> bool,
+        other_buckets: &[i64],
+    ) {
+        if !self.options.count_zeros {
+            return;
+        }
+        let interval = constants::BUCKET_SECS;
+        let mut buckets: Vec<i64> = Vec::new();
+        let held = self.series_buckets();
+        let any_series = !held.is_empty() || !other_buckets.is_empty();
+        for ts in held.into_iter().chain(other_buckets.iter().copied()) {
+            if flushed(ts) && !buckets.contains(&ts) {
+                buckets.push(ts);
+            }
+        }
+        if !any_series && self.last_cutoff + interval <= cutoff {
+            buckets.push(cutoff - interval);
+        }
+        let zeros: Vec<Metric> = buckets
+            .iter()
+            .flat_map(|&bucket| {
+                self.counters
+                    .values()
+                    .filter(move |(_, _, last_seen)| last_seen + COUNTER_EXPIRY_SECS > bucket)
+                    .map(move |(name, tags, _)| Metric {
+                        name: *name,
+                        value: MetricValue::Count(0.0),
+                        tags: tags.clone(),
+                        id: metric::id(*name, tags, bucket),
+                        timestamp: bucket,
+                    })
+            })
+            .collect();
+        for zero in zeros {
+            if let Err(e) = self.insert_untracked(zero) {
+                warn!("Failed to add a counter zero: {e:?}");
+            }
+        }
+        self.counters.retain(|_, (_, _, last_seen)| {
+            *last_seen + COUNTER_EXPIRY_SECS + CONTEXT_EXPIRY_SECS > cutoff
+        });
+        self.last_cutoff = cutoff;
+    }
+
+    /// Inserts without tracking the metric as a count context.
+    fn insert_untracked(&mut self, metric: Metric) -> Result<(), errors::Insert> {
+        let count_zeros = std::mem::replace(&mut self.options.count_zeros, false);
+        let inserted = self.insert(metric);
+        self.options.count_zeros = count_zeros;
+        inserted
     }
 
     fn consume_metrics_where(&mut self, take: impl Fn(&Metric) -> bool) -> Vec<Series> {
@@ -223,10 +345,11 @@ impl Aggregator {
             series: Vec::with_capacity(1_024),
         };
         let mut this_batch_size = 0u64;
+        let options = &self.options;
         for metric in self
             .map
             .extract_if(|entry| !matches!(entry.value, MetricValue::Distribution(_)) && take(entry))
-            .flat_map(|entry| build_metrics(&entry, self.tags.clone()))
+            .flat_map(|entry| build_metrics(&entry, self.tags.clone(), options))
         {
             // TODO serialization is made twice for each point. If we return a Vec<u8> we can avoid
             // that
@@ -278,7 +401,11 @@ impl Aggregator {
     }
 }
 
-fn build_sketch(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<Sketch> {
+fn build_sketch(
+    entry: &Metric,
+    mut base_tag_vec: SortedTags,
+    options: &AggregatorOptions,
+) -> Option<Sketch> {
     let sketch = entry.value.get_sketch()?;
     let mut dogsketch = Dogsketch::default();
     sketch.merge_to_dogsketch(&mut dogsketch);
@@ -293,7 +420,7 @@ fn build_sketch(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<Sketch> 
     }
     sketch.set_tags(base_tag_vec.to_strings());
 
-    if let Some(origin) = entry.find_origin(base_tag_vec) {
+    if let Some(origin) = find_origin(entry, base_tag_vec, options) {
         sketch.set_metadata(Metadata {
             origin: MessageField::some(origin),
             special_fields: SpecialFields::default(),
@@ -305,7 +432,11 @@ fn build_sketch(entry: &Metric, mut base_tag_vec: SortedTags) -> Option<Sketch> 
 
 /// Builds the series of one aggregated entry: one for a count or gauge, one per aggregate for a
 /// histogram.
-fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToShip> {
+fn build_metrics(
+    entry: &Metric,
+    mut base_tag_vec: SortedTags,
+    options: &AggregatorOptions,
+) -> Vec<MetricToShip> {
     let resources = entry
         .tags
         .as_ref()
@@ -314,7 +445,7 @@ fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToSh
     if let Some(tags) = entry.tags.clone() {
         base_tag_vec.extend(&tags);
     }
-    let origin = entry.find_origin(base_tag_vec.clone());
+    let origin = find_origin(entry, base_tag_vec.clone(), options);
     let tags = base_tag_vec.to_strings();
 
     let points = match &entry.value {
@@ -322,7 +453,7 @@ fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToSh
         MetricValue::Gauge(v) => vec![("", datadog::DdMetricKind::Gauge, *v)],
         #[allow(clippy::cast_precision_loss)]
         MetricValue::Set(values) => vec![("", datadog::DdMetricKind::Gauge, values.len() as f64)],
-        MetricValue::Histogram(samples) => histogram_aggregates(samples),
+        MetricValue::Histogram(samples) => histogram_aggregates(samples, &options.histogram),
         MetricValue::Distribution(_) => Vec::new(),
     };
     points
@@ -342,6 +473,7 @@ fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToSh
                     timestamp: entry.timestamp as u64,
                 }],
                 tags: tags.clone(),
+                source_type_name: None,
                 metadata: origin.as_ref().map(|o| MetadataToShip {
                     origin: Some(OriginToShip {
                         origin_product: o.origin_product,
@@ -354,10 +486,23 @@ fn build_metrics(entry: &Metric, mut base_tag_vec: SortedTags) -> Vec<MetricToSh
         .collect()
 }
 
-/// The Go Agent's default histogram aggregates (`max`, `median`, `avg`, `count`) and
-/// percentile (`95percentile`), computed as its `Histogram.flush` does: weighted, over sorted
-/// samples. `count` is the sum of the weights.
-fn histogram_aggregates(samples: &[(f64, f64)]) -> Vec<(&'static str, datadog::DdMetricKind, f64)> {
+fn find_origin(
+    entry: &Metric,
+    tags: SortedTags,
+    options: &AggregatorOptions,
+) -> Option<datadog_protos::metrics::Origin> {
+    match &options.fixed_origins {
+        Some(fixed) => Some(fixed.of(&entry.name)),
+        None => entry.find_origin(tags),
+    }
+}
+
+/// The Go Agent's histogram aggregates and percentiles, computed as its `Histogram.flush`
+/// does: weighted, over sorted samples. `count` is the sum of the weights.
+fn histogram_aggregates(
+    samples: &[(f64, f64)],
+    config: &HistogramConfig,
+) -> Vec<(&'static str, datadog::DdMetricKind, f64)> {
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
     let Some(&(max, _)) = sorted.last() else {
@@ -377,13 +522,24 @@ fn histogram_aggregates(samples: &[(f64, f64)]) -> Vec<(&'static str, datadog::D
             .map_or(max, |(v, _)| *v)
     };
     use datadog::DdMetricKind::{Count, Gauge};
-    vec![
-        (".max", Gauge, max),
-        (".median", Gauge, rank((count - 1.0) / 2.0)),
-        (".avg", Gauge, sum / count),
-        (".count", Count, count),
-        (".95percentile", Gauge, rank((95.0 * count - 1.0) / 100.0)),
-    ]
+    let suffix = |s: String| -> &'static str { Ustr::from(&s).as_str() };
+    let aggregates = config.aggregates.iter().filter_map(|a| {
+        let (kind, value) = match a.as_str() {
+            "max" => (Gauge, max),
+            "min" => (Gauge, sorted[0].0),
+            "median" => (Gauge, rank((count - 1.0) / 2.0)),
+            "avg" => (Gauge, sum / count),
+            "sum" => (Gauge, sum),
+            "count" => (Count, count),
+            _ => return None,
+        };
+        Some((suffix(format!(".{a}")), kind, value))
+    });
+    let percentiles = config.percentiles.iter().map(|p| {
+        let value = rank((f64::from(*p) * count - 1.0) / 100.0);
+        (suffix(format!(".{p}percentile")), Gauge, value)
+    });
+    aggregates.chain(percentiles).collect()
 }
 
 #[cfg(test)]
@@ -477,7 +633,7 @@ pub mod tests {
             (&[(1.0, 1.0), (9.0, 3.0)], [9.0, 9.0, 7.0, 4.0, 9.0]),
         ];
         for (samples, want) in cases {
-            let got: Vec<(&str, f64)> = super::histogram_aggregates(samples)
+            let got: Vec<(&str, f64)> = super::histogram_aggregates(samples, &Default::default())
                 .into_iter()
                 .map(|(name, _, v)| (name, v))
                 .collect();
@@ -485,6 +641,103 @@ pub mod tests {
             let want: Vec<(&str, f64)> = names.into_iter().zip(want).collect();
             assert_eq!(got, want, "{samples:?}");
         }
+    }
+
+    #[test]
+    fn counter_zeros_follow_go() {
+        let options = crate::aggregator::AggregatorOptions {
+            count_zeros: true,
+            ..Default::default()
+        };
+        let mut aggregator = Aggregator::new(EMPTY_TAGS, 10)
+            .unwrap()
+            .with_options(options);
+        for packet in [
+            "c:1|c|T1700000000",
+            "g:1|g|T1700000010",
+            "d:1|d|T1700000040",
+        ] {
+            aggregator.insert(parse(packet).unwrap()).unwrap();
+        }
+        let points = |aggregator: &mut Aggregator, cutoff: i64| {
+            let mut got: Vec<(String, u64, f64)> = aggregator
+                .consume_metrics_before(cutoff)
+                .iter()
+                .flat_map(|s| s.series.iter())
+                .map(|m| {
+                    (
+                        m.metric.to_string(),
+                        m.points[0].timestamp,
+                        m.points[0].value,
+                    )
+                })
+                .collect();
+            got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            got
+        };
+        // (cutoff, series sent)
+        let s = |n: &str, ts: u64, v: f64| (n.to_string(), ts, v);
+        let cases = [
+            // Every flushed bucket gets a zero.
+            (
+                1_700_000_020,
+                vec![
+                    s("c", 1_700_000_000, 1.0),
+                    s("c", 1_700_000_010, 0.0),
+                    s("g", 1_700_000_010, 1.0),
+                ],
+            ),
+            // No series left: the bucket that closed since the last flush gets one.
+            (1_700_000_030, vec![s("c", 1_700_000_020, 0.0)]),
+            (1_700_000_030, vec![]),
+            // 300 s after the last sample, no more zeros.
+            (1_700_000_300, vec![s("c", 1_700_000_290, 0.0)]),
+            (1_700_000_310, vec![]),
+        ];
+        for (cutoff, want) in cases {
+            assert_eq!(points(&mut aggregator, cutoff), want, "{cutoff}");
+        }
+
+        // Buckets holding series in another aggregator get zeros too.
+        aggregator
+            .insert(parse("c:1|c|T1700000400").unwrap())
+            .unwrap();
+        let _ = aggregator.consume_metrics_before(1_700_000_410);
+        let zeros: Vec<u64> = aggregator
+            .consume_metrics_before_with(
+                1_700_000_440,
+                &[1_700_000_410, 1_700_000_420, 1_700_000_440],
+            )
+            .iter()
+            .flat_map(|s| s.series.iter())
+            .map(|m| m.points[0].timestamp)
+            .collect();
+        let mut zeros = zeros;
+        zeros.sort_unstable();
+        assert_eq!(zeros, vec![1_700_000_410, 1_700_000_420]);
+    }
+
+    #[test]
+    fn histogram_config_picks_series() {
+        let config = crate::aggregator::HistogramConfig {
+            aggregates: ["min", "sum", "nope"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            percentiles: vec![50, 99],
+        };
+        let got: Vec<(&str, f64)> =
+            super::histogram_aggregates(&[(3.0, 1.0), (1.0, 1.0), (4.0, 1.0), (2.0, 1.0)], &config)
+                .into_iter()
+                .map(|(name, _, v)| (name, v))
+                .collect();
+        let want = [
+            (".min", 1.0),
+            (".sum", 10.0),
+            (".50percentile", 2.0),
+            (".99percentile", 4.0),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -687,6 +940,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: max_batch,
             max_batch_bytes_sketch_metric: 1_500,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(tot, &mut aggregator, "d".to_string());
@@ -712,6 +968,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: 1_000,
             max_batch_bytes_sketch_metric: max_bytes,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(
@@ -755,6 +1014,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: 1_000,
             max_batch_bytes_sketch_metric: max_bytes,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(tot, &mut aggregator, "d".to_string());
@@ -821,6 +1083,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: 1_000,
             max_batch_bytes_sketch_metric: 1_500,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(tot, &mut aggregator, "c".to_string());
@@ -848,6 +1113,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: 1_000,
             max_batch_bytes_sketch_metric: 1_000,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(total_number_of_metrics, &mut aggregator, "c".to_string());
@@ -883,6 +1151,9 @@ pub mod tests {
             max_batch_entries_sketch_metric: 1_000,
             max_batch_bytes_sketch_metric: 1_000,
             max_context: 1_000,
+            options: Default::default(),
+            counters: Default::default(),
+            last_cutoff: 0,
         };
 
         add_metrics(tot, &mut aggregator, "c".to_string());
