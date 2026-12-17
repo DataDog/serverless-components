@@ -19,8 +19,13 @@ use tracing::{error, warn};
 
 use crate::workload::Workload;
 
-/// Lets traces received just before exit reach the aggregator.
+/// Lets traces received just before exit reach the aggregator. Counted inside
+/// `TRACE_STOP_TIMEOUT`, like Go's trace agent draining in-flight traces in Stop.
 const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
+
+/// Go's per-step shutdown limit for stopping (and flushing) the trace agent
+/// (traceStopTimeout, main.go:104). Overrun logs a warning and shutdown goes on.
+const TRACE_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// How long to wait for the trace agent to listen before starting the app anyway.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,11 +79,23 @@ impl Agent {
         Ok(Agent { trace_flusher })
     }
 
-    /// Sends every buffered trace.
+    /// Sends every buffered trace, giving up after Go's trace stop limit.
     pub async fn flush(&self) {
-        tokio::time::sleep(AGGREGATOR_SETTLE).await;
-        self.trace_flusher.flush().await;
+        let stop = async {
+            tokio::time::sleep(AGGREGATOR_SETTLE).await;
+            self.trace_flusher.flush().await;
+        };
+        if !within(TRACE_STOP_TIMEOUT, stop).await {
+            warn!(
+                "Trace agent did not stop in time, continuing shutdown: context deadline exceeded"
+            );
+        }
     }
+}
+
+/// Runs one shutdown step for at most `limit`. Returns false if the step was cut off.
+async fn within(limit: Duration, step: impl std::future::Future<Output = ()>) -> bool {
+    tokio::time::timeout(limit, step).await.is_ok()
 }
 
 /// Polls until something accepts TCP connections on localhost `port`, or `timeout` passes.
@@ -97,6 +114,13 @@ async fn wait_for_listener(port: u16, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn within_cuts_off_a_step_that_overruns_its_limit() {
+        assert!(within(Duration::from_secs(1), async {}).await);
+        let slow = tokio::time::sleep(Duration::from_secs(5));
+        assert!(!within(Duration::from_millis(20), slow).await);
+    }
 
     #[tokio::test]
     async fn wait_for_listener_sees_a_bound_port_and_times_out_on_a_free_one() {
