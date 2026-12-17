@@ -6,50 +6,178 @@
 /// The cloud workload, detected from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Workload {
+    MicroVm,
+    CloudRun { function: bool },
+    CloudRunJob,
     ContainerApp { name: String },
+    AppService,
     Local,
 }
 
 impl Workload {
-    /// Detects the workload from a variable lookup.
+    /// Detects the workload from a variable lookup. Like Go's `GetCloudServiceType`, the first
+    /// match wins and each test is presence only, so an empty value counts.
     pub fn detect(get: impl Fn(&str) -> Option<String>) -> Workload {
-        match get("CONTAINER_APP_NAME") {
-            Some(name) if !name.is_empty() => Workload::ContainerApp { name },
-            _ => Workload::Local,
+        let set = |k: &str| get(k).is_some();
+        if set("AWS_LAMBDA_MICROVM_IMAGE_ARN") {
+            Workload::MicroVm
+        } else if set("K_SERVICE") {
+            Workload::CloudRun {
+                function: set("FUNCTION_TARGET"),
+            }
+        } else if set("CLOUD_RUN_JOB") {
+            Workload::CloudRunJob
+        } else if let Some(name) = get("CONTAINER_APP_NAME") {
+            Workload::ContainerApp { name }
+        } else if set("WEBSITE_STACK") {
+            Workload::AppService
+        } else {
+            Workload::Local
         }
     }
 
     pub fn app_name(&self) -> Option<String> {
         match self {
             Workload::ContainerApp { name } => Some(name.clone()),
-            Workload::Local => None,
+            _ => None,
         }
+    }
+
+    /// Whether workload init exits fatally. Container Apps needs `DD_AZURE_SUBSCRIPTION_ID` and
+    /// `DD_AZURE_RESOURCE_GROUP` to be present (empty passes). Go only runs init when the
+    /// trimmed `DD_API_KEY` is not empty.
+    pub fn init_fails(&self, get: impl Fn(&str) -> Option<String>) -> bool {
+        let has_api_key = get("DD_API_KEY").is_some_and(|k| !k.trim().is_empty());
+        matches!(self, Workload::ContainerApp { .. })
+            && has_api_key
+            && (get("DD_AZURE_SUBSCRIPTION_ID").is_none()
+                || get("DD_AZURE_RESOURCE_GROUP").is_none())
+    }
+
+    /// Go's error for any architecture but amd64, except on MicroVM. `arch` is a Rust
+    /// architecture name (`std::env::consts::ARCH`); the message uses Go's name for it.
+    pub fn unsupported_arch_message(&self, arch: &str) -> Option<String> {
+        let go_arch = match arch {
+            "x86_64" => return None,
+            "aarch64" => "arm64",
+            "x86" => "386",
+            other => other,
+        };
+        if *self == Workload::MicroVm {
+            return None;
+        }
+        Some(format!(
+            "serverless-init is running on an unsupported architecture ({go_arch}). Monitoring may behave unexpectedly."
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn lookup(env: &BTreeMap<String, String>) -> impl Fn(&str) -> Option<String> + '_ {
+        |k| env.get(k).cloned()
+    }
+
+    fn env(vars: &[(&str, &str)]) -> BTreeMap<String, String> {
+        vars.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Go's names for the workloads in `cases/workloads.detect-precedence.yaml`.
+    fn go_name(w: &Workload) -> &'static str {
+        match w {
+            Workload::MicroVm => "microvm",
+            Workload::CloudRun { function: false } => "cloud_run",
+            Workload::CloudRun { function: true } => "cloud_run_function",
+            Workload::CloudRunJob => "cloud_run_job",
+            Workload::ContainerApp { .. } => "container_app",
+            Workload::AppService => "app_service",
+            Workload::Local => "local",
+        }
+    }
 
     #[test]
     fn detect() {
-        let cases: [(&[(&str, &str)], Workload); 3] = [
+        let cases: [(&[(&str, &str)], &str); 4] = [
+            (&[], "local"),
+            (&[("CONTAINER_APP_NAME", "")], "container_app"),
             (
-                &[("CONTAINER_APP_NAME", "parity-app")],
-                Workload::ContainerApp {
-                    name: "parity-app".to_string(),
-                },
+                &[("CLOUD_RUN_JOB", ""), ("CONTAINER_APP_NAME", "app")],
+                "cloud_run_job",
             ),
-            (&[("CONTAINER_APP_NAME", "")], Workload::Local),
-            (&[], Workload::Local),
+            (&[("WEBSITE_STACK", "NODE")], "app_service"),
         ];
         for (vars, want) in cases {
-            let got = Workload::detect(|k| {
-                vars.iter()
-                    .find(|(name, _)| *name == k)
-                    .map(|(_, v)| v.to_string())
-            });
-            assert_eq!(got, want, "vars {vars:?}");
+            let vars = env(vars);
+            assert_eq!(go_name(&Workload::detect(lookup(&vars))), want, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn detect_precedence_cases() {
+        for c in crate::cases::load("workloads.detect-precedence") {
+            let got = go_name(&Workload::detect(lookup(&c.input.env)));
+            assert_eq!(got, c.expected["workload"].as_str().unwrap(), "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn init_fails() {
+        const ACA: (&str, &str) = ("CONTAINER_APP_NAME", "app");
+        let cases: [(&[(&str, &str)], bool); 4] = [
+            (
+                &[ACA, ("DD_API_KEY", "k"), ("DD_AZURE_RESOURCE_GROUP", "rg")],
+                true,
+            ),
+            (
+                &[
+                    ACA,
+                    ("DD_API_KEY", "k"),
+                    ("DD_AZURE_SUBSCRIPTION_ID", ""),
+                    ("DD_AZURE_RESOURCE_GROUP", ""),
+                ],
+                false,
+            ),
+            (&[ACA, ("DD_API_KEY", " ")], false),
+            (&[("DD_API_KEY", "k")], false),
+        ];
+        for (vars, want) in cases {
+            let vars = env(vars);
+            let w = Workload::detect(lookup(&vars));
+            assert_eq!(w.init_fails(lookup(&vars)), want, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn container_app_required_settings_cases() {
+        for c in crate::cases::load("workloads.container-app-required-settings") {
+            let mut vars = c.input.env.clone();
+            vars.insert("CONTAINER_APP_NAME".to_string(), "app".to_string());
+            let w = Workload::detect(lookup(&vars));
+            let want = c.expected["fatal"].as_bool().unwrap();
+            assert_eq!(w.init_fails(lookup(&vars)), want, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn unsupported_arch_message() {
+        let msg = |a: &str| {
+            format!(
+                "serverless-init is running on an unsupported architecture ({a}). Monitoring may behave unexpectedly."
+            )
+        };
+        let cases = [
+            (Workload::Local, "x86_64", None),
+            (Workload::Local, "aarch64", Some(msg("arm64"))),
+            (Workload::AppService, "x86", Some(msg("386"))),
+            (Workload::MicroVm, "aarch64", None),
+        ];
+        for (w, arch, want) in cases {
+            assert_eq!(w.unsupported_arch_message(arch), want, "{w:?} {arch}");
         }
     }
 }

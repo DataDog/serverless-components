@@ -5,6 +5,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
 
+#[cfg(test)]
+mod cases;
 mod core;
 mod lifecycle;
 mod workload;
@@ -18,7 +20,15 @@ async fn main() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let workload = workload::Workload::detect(|k| std::env::var(k).ok());
+    let env = |k: &str| std::env::var(k).ok();
+    let workload = workload::Workload::detect(env);
+    if let Some(msg) = workload.unsupported_arch_message(std::env::consts::ARCH) {
+        error!("{msg}");
+    }
+    // Go exits with log.Fatalf, whose message never reaches the output.
+    if workload.init_fails(env) {
+        std::process::exit(1);
+    }
 
     let agent = match core::Agent::start(&workload) {
         Ok(a) => Some(a),
