@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::peer_tags::peer_tag_keys;
+use libdd_trace_normalization::normalize_utils::normalize_tag_value;
 use libdd_types::Endpoint;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -57,6 +58,13 @@ fn error_rare_sample_tracer_drop_enabled(raw: &str) -> bool {
 /// when nonempty, otherwise the agent's configured env. Shared by stats
 /// flushing and error-rescue sampling so the fallback rule can't drift
 /// between the two.
+/// Go's `DefaultEnv`: `DD_ENV` normalized as a tag value, `none` when unset or empty.
+fn default_env(raw: Option<&str>) -> String {
+    let mut env = raw.filter(|e| !e.is_empty()).unwrap_or("none").to_string();
+    normalize_tag_value(&mut env);
+    env
+}
+
 pub(crate) fn resolve_payload_env<'a>(payload_env: &'a str, config_env: &'a str) -> &'a str {
     if payload_env.is_empty() {
         config_env
@@ -338,7 +346,7 @@ impl Config {
                 .or_else(|_| env::var("HTTPS_PROXY"))
                 .ok(),
             tags,
-            env: env::var("DD_ENV").unwrap_or_else(|_| "none".to_string()),
+            env: default_env(env::var("DD_ENV").ok().as_deref()),
             peer_tags: peer_tag_keys()?,
             experimental_features_enabled,
             additional_metric_tags: if experimental_features_enabled {
@@ -1145,6 +1153,18 @@ pub mod test_helpers {
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
+        }
+    }
+
+    #[test]
+    fn test_default_env() {
+        for (raw, want) in [
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("Parity-Env"), "parity-env"),
+            (Some("my env!"), "my_env"),
+        ] {
+            assert_eq!(super::default_env(raw), want, "{raw:?}");
         }
     }
 }

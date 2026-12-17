@@ -697,6 +697,7 @@ dependencies = [
  "libdd-common",
  "libdd-library-config",
  "libdd-networking",
+ "libdd-trace-normalization",
  "libdd-trace-obfuscation 13.0.0",
  "libdd-trace-protobuf",
  "libdd-trace-stats 14.0.0",
