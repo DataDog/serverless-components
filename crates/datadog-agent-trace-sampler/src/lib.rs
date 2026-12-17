@@ -64,9 +64,11 @@
 //! }
 //! ```
 
+mod priority_sampler;
 mod score_sampler;
 mod signature;
 
+pub use priority_sampler::{PrioritySampler, weight_root};
 pub use score_sampler::ErrorsSampler;
 pub use signature::Signature;
 
