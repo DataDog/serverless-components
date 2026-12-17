@@ -47,7 +47,7 @@ async fn main() {
         );
         (None, None, None)
     } else {
-        let agent = core::Agent::start(&workload, span_modifier, tags::function_tags(env))
+        let agent = core::Agent::start(&workload, span_modifier, tags::function_tags(env), env)
             .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
             .ok();
         let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);

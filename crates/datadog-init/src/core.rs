@@ -9,13 +9,15 @@ use std::time::Duration;
 use datadog_trace_agent::{
     aggregator::TraceAggregator,
     config::{Config, Tags},
-    env_verifier, mini_agent, proxy_flusher, stats_flusher, stats_processor,
+    env_verifier, mini_agent, proxy_flusher,
+    stats_concentrator_service::StatsConcentratorService,
+    stats_flusher, stats_processor,
     trace_flusher::{ServerlessTraceFlusher, TraceFlusher},
     trace_processor::{self, SpanModifier},
 };
 use libdd_trace_utils::trace_utils::EnvironmentType;
 use tokio::sync::Mutex;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::workload::Workload;
 
@@ -49,8 +51,26 @@ fn profile_tags(tags: &std::collections::HashMap<String, String>) -> Vec<(String
 /// Lets traces received just before exit reach the aggregator.
 const AGGREGATOR_SETTLE: Duration = Duration::from_millis(100);
 
+/// Go's `traceStopTimeout`: how long shutdown waits for the trace agent's last stats.
+const STOP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Go's `apm_config.span_derived_primary_tags` (honored because serverless-init sets
+/// `serverless.enabled`): a JSON list of span tag keys used as extra stats dimensions. A value
+/// that is not a JSON list is logged and ignored.
+fn span_derived_primary_tags(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str(raw).unwrap_or_else(|e| {
+        error!("datadog-init: DD_APM_SPAN_DERIVED_PRIMARY_TAGS is not a JSON list: {e}");
+        Vec::new()
+    })
+}
+
 pub struct Agent {
     trace_flusher: Arc<ServerlessTraceFlusher>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Agent {
@@ -60,6 +80,7 @@ impl Agent {
         workload: &Workload,
         span_modifier: SpanModifier,
         function_tags: std::collections::HashMap<String, String>,
+        get: impl Fn(&str) -> Option<String>,
     ) -> Result<Agent, Box<dyn std::error::Error>> {
         // libdd-trace-utils has no Container Apps type yet. AzureSpringApp is the
         // closest: no cloud metadata call and no function tags.
@@ -71,7 +92,21 @@ impl Agent {
         // Go serverless-init 1.13.0's /info: trace-agent version 7.86.1, P0s may be dropped.
         config.info_version = Some(GO_TRACE_AGENT_VERSION.to_string());
         config.client_drop_p0s = Some(true);
+        // Go's concentrator, replaced by a no-op when DD_SERVERLESS_INIT_DISABLE_TRACE_STATS is
+        // true; tracer stats are forwarded either way.
+        config.agent_stats_computation_enabled =
+            !crate::metrics::parse_bool(get("DD_SERVERLESS_INIT_DISABLE_TRACE_STATS").as_deref());
+        config.forward_client_stats = true;
+        config.additional_metric_tags =
+            span_derived_primary_tags(get("DD_APM_SPAN_DERIVED_PRIMARY_TAGS").as_deref());
         let config = Arc::new(config);
+
+        let (concentrator, concentrator_task) = if config.agent_stats_computation_enabled {
+            let (service, handle) = StatsConcentratorService::new(Arc::clone(&config));
+            (Some(handle), Some(tokio::spawn(service.run())))
+        } else {
+            (None, None)
+        };
 
         let trace_flusher = Arc::new(ServerlessTraceFlusher::new(
             Arc::new(Mutex::new(TraceAggregator::default())),
@@ -81,30 +116,39 @@ impl Agent {
             config: Arc::clone(&config),
             env_verifier: Arc::new(env_verifier::ServerlessEnvVerifier::default()),
             trace_processor: Arc::new(trace_processor::ServerlessTraceProcessor::new(
-                None, &config,
+                concentrator.clone(),
+                &config,
             )),
             trace_flusher: trace_flusher.clone(),
             stats_processor: Arc::new(stats_processor::ServerlessStatsProcessor {}),
             stats_flusher: Arc::new(stats_flusher::ServerlessStatsFlusher {
-                stats_concentrator: None,
+                stats_concentrator: concentrator,
             }),
             proxy_flusher: Arc::new(proxy_flusher::ProxyFlusher::new(Arc::clone(&config))),
         };
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
-            let _keep_open = shutdown_tx;
-            if let Err(e) = agent.start_mini_agent(shutdown_rx, None).await {
+        let task = tokio::spawn(async move {
+            if let Err(e) = agent.start_mini_agent(shutdown_rx, concentrator_task).await {
                 error!("datadog-init: trace agent stopped: {e:?}");
             }
         });
-        Ok(Agent { trace_flusher })
+        Ok(Agent {
+            trace_flusher,
+            shutdown_tx,
+            task,
+        })
     }
 
-    /// Sends every buffered trace.
-    pub async fn flush(&self) {
+    /// Sends every buffered trace, then stops the agent, which force-flushes the stats
+    /// (open buckets too), bounded like Go's Stop.
+    pub async fn flush(self) {
         tokio::time::sleep(AGGREGATOR_SETTLE).await;
         self.trace_flusher.flush().await;
+        let _ = self.shutdown_tx.send(true);
+        if tokio::time::timeout(STOP_TIMEOUT, self.task).await.is_err() {
+            warn!("datadog-init: trace agent did not stop in time, continuing shutdown");
+        }
     }
 }
 
@@ -125,5 +169,19 @@ mod tests {
         let want = [("aca.replica.name", "r1"), ("_dd.origin", "containerapp")]
             .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(profile_tags(&tags), want);
+    }
+
+    #[test]
+    fn span_derived_primary_tags_cases() {
+        let cases: [(Option<&str>, &[&str]); 5] = [
+            (None, &[]),
+            (Some(""), &[]),
+            (Some(r#"["parity.region"]"#), &["parity.region"]),
+            (Some(r#"["a.b", "c"]"#), &["a.b", "c"]),
+            (Some("parity.region"), &[]),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(span_derived_primary_tags(raw), want, "{raw:?}");
+        }
     }
 }

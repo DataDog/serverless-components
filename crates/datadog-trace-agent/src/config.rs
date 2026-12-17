@@ -212,6 +212,9 @@ pub struct Config {
     /// after Go's host, default_env and agent_version tags. `None` buffers them through the
     /// `ProxyFlusher`.
     pub profiling_extra_tags: Option<Vec<(String, String)>>,
+    /// Go agent behavior, set by datadog-init: tracer stats from /v0.6/stats are forwarded
+    /// even when the agent computes stats itself.
+    pub forward_client_stats: bool,
 }
 
 impl Config {
@@ -404,6 +407,7 @@ impl Config {
             info_version: None,
             client_drop_p0s: None,
             profiling_extra_tags: None,
+            forward_client_stats: false,
         })
     }
 }
@@ -1180,6 +1184,7 @@ pub mod test_helpers {
             info_version: None,
             client_drop_p0s: None,
             profiling_extra_tags: None,
+            forward_client_stats: false,
             agent_stats_computation_enabled: true,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,

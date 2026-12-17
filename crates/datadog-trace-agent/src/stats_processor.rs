@@ -47,7 +47,7 @@ impl StatsProcessor for ServerlessStatsProcessor {
         // When the agent computes trace stats itself, tracer computed stats sent to this
         // endpoint are redundant and are dropped. The body is still drained so the
         // connection can be kept alive for the next request instead of being closed.
-        if config.agent_stats_computation_enabled {
+        if config.agent_stats_computation_enabled && !config.forward_client_stats {
             if let Err(err) = body.collect().await {
                 debug!("Error draining /v0.6/stats request body while dropping stats: {err}");
             }
@@ -163,6 +163,7 @@ mod tests {
             info_version: None,
             client_drop_p0s: None,
             profiling_extra_tags: None,
+            forward_client_stats: false,
             agent_stats_computation_enabled,
             error_sampler: datadog_agent_trace_sampler::ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
@@ -192,5 +193,25 @@ mod tests {
         // nothing should have been sent to the stats flusher on this path
         assert!(rx.try_recv().is_err());
         drop(rx);
+    }
+
+    // With forward_client_stats (Go agent behavior), tracer stats are parsed and forwarded
+    // even when the agent computes stats: this invalid body reaches the deserializer.
+    #[tokio::test]
+    async fn test_process_stats_forwards_when_configured() {
+        let mut config = create_test_config(true);
+        config.forward_client_stats = true;
+        let (tx, _rx) = mpsc::channel(1);
+        let request = Request::builder()
+            .header("Content-Length", "17")
+            .body(http_common::Body::from_bytes(
+                hyper::body::Bytes::from_static(b"not valid msgpack"),
+            ))
+            .unwrap();
+        let response = ServerlessStatsProcessor {}
+            .process_stats(std::sync::Arc::new(config), request, tx)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

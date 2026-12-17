@@ -732,6 +732,7 @@ mod tests {
             info_version: None,
             client_drop_p0s: None,
             profiling_extra_tags: None,
+            forward_client_stats: false,
             agent_stats_computation_enabled: false,
             error_sampler: ErrorSamplerConfig::default(),
             error_rare_sample_tracer_drop: false,
