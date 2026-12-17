@@ -9,9 +9,10 @@ description = "Rust port of serverless-init: runs the user's app and the Datadog
 datadog-trace-agent = { path = "../datadog-trace-agent" }
 libc = "0.2"
 libdd-trace-utils = { workspace = true, features = ["https"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
 tracing = { version = "0.1", default-features = false }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }

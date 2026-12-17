@@ -8,10 +8,10 @@
 mod core;
 mod env;
 mod lifecycle;
+mod settings;
 mod workload;
 
-use tracing::error;
-use tracing_subscriber::EnvFilter;
+use tracing::{error, warn};
 
 fn main() {
     // Before the runtime starts any thread, so setting our own env is sound.
@@ -31,17 +31,29 @@ fn main() {
 }
 
 async fn run() -> i32 {
-    let filter = EnvFilter::try_from_env("DD_LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let env = |k: &str| std::env::var(k).ok();
+    tracing_subscriber::fmt()
+        .with_max_level(settings::log_level(env("DD_LOG_LEVEL").as_deref()))
+        .event_format(settings::GoFormat)
+        .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let workload = workload::Workload::detect(|k| std::env::var(k).ok());
+    let workload = workload::Workload::detect(env);
 
-    let agent = match core::Agent::start(&workload).await {
-        Ok(a) => Some(a),
-        Err(e) => {
-            error!("datadog-init: trace agent not started: {e}");
-            None
+    // Without a key Go runs the app with no trace agent and DogStatsD off (the metrics agent,
+    // once added, must not start either). Logs still pass through.
+    let agent = if settings::api_key(env("DD_API_KEY").as_deref()).is_none() {
+        warn!(
+            "DD_API_KEY is not set; trace and metric collection are disabled. Set DD_API_KEY to enable monitoring."
+        );
+        None
+    } else {
+        match core::Agent::start(&workload).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                error!("datadog-init: trace agent not started: {e}");
+                None
+            }
         }
     };
 
