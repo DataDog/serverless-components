@@ -29,6 +29,17 @@ pub(crate) enum DdMetricKind {
     Count,
     /// An instantaneous value
     Gauge,
+    /// A point sent as is, with no interval: the Go Agent's OTLP series (`Count`, `Rate` or
+    /// `Gauge` there), which skip the aggregator.
+    Raw(PointType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The intake type of a `DdMetricKind::Raw` point.
+pub enum PointType {
+    Count,
+    Rate,
+    Gauge,
 }
 
 impl Serialize for DdMetricKind {
@@ -37,8 +48,12 @@ impl Serialize for DdMetricKind {
         S: Serializer,
     {
         match *self {
-            DdMetricKind::Count => serializer.serialize_u32(0),
-            DdMetricKind::Gauge => serializer.serialize_u32(1),
+            DdMetricKind::Count | DdMetricKind::Raw(PointType::Count | PointType::Rate) => {
+                serializer.serialize_u32(0)
+            }
+            DdMetricKind::Gauge | DdMetricKind::Raw(PointType::Gauge) => {
+                serializer.serialize_u32(1)
+            }
         }
     }
 }
@@ -76,7 +91,7 @@ pub struct Origin {
     pub(crate) origin_product_detail: u32,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, Default)]
 /// A collection of metrics as defined by the Datadog Metrics API.
 // NOTE we have a number of `Vec` instances in this implementation that could
 // otherwise be arrays, given that we have constants. Serializing to JSON would
@@ -134,6 +149,39 @@ impl Series {
     }
 }
 
+impl Series {
+    /// One point as the Go Agent's OTLP pipeline sends it, straight to the serializer: its own
+    /// type, no interval, the point's timestamp, the tags in order, and an origin with only a
+    /// product.
+    #[must_use]
+    pub fn point(
+        metric: &str,
+        kind: PointType,
+        value: f64,
+        timestamp: u64,
+        tags: Vec<String>,
+        origin_product: u32,
+    ) -> Series {
+        Series {
+            series: vec![Metric {
+                metric: ustr::Ustr::from(metric).as_str(),
+                points: [Point { timestamp, value }],
+                resources: Vec::new(),
+                kind: DdMetricKind::Raw(kind),
+                tags,
+                source_type_name: None,
+                metadata: Some(Metadata {
+                    origin: Some(Origin {
+                        origin_product,
+                        origin_sub_product: 0,
+                        origin_product_detail: 0,
+                    }),
+                }),
+            }],
+        }
+    }
+}
+
 /// Counts are sent as rates over a bucket.
 use crate::constants::BUCKET_SECS;
 
@@ -154,7 +202,11 @@ impl Series {
             }
             let (kind, divisor, interval) = match m.kind {
                 DdMetricKind::Count => (MetricType::RATE, BUCKET_SECS as f64, BUCKET_SECS),
-                DdMetricKind::Gauge => (MetricType::GAUGE, 1.0, 0),
+                DdMetricKind::Gauge | DdMetricKind::Raw(PointType::Gauge) => {
+                    (MetricType::GAUGE, 1.0, 0)
+                }
+                DdMetricKind::Raw(PointType::Count) => (MetricType::COUNT, 1.0, 0),
+                DdMetricKind::Raw(PointType::Rate) => (MetricType::RATE, 1.0, 0),
             };
             s.type_ = kind.into();
             s.interval = interval;
@@ -223,6 +275,38 @@ mod tests {
             assert_eq!(got.points[0].timestamp, 1_700_000_000, "{kind:?}");
             assert_eq!(got.interval, want_interval, "{kind:?}");
             assert_eq!(got.tags, vec!["a:b".to_string()], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn point_is_sent_as_is() {
+        // (type) -> (intake type, interval)
+        let cases = [
+            (PointType::Count, 1, 0),
+            (PointType::Rate, 2, 0),
+            (PointType::Gauge, 3, 0),
+        ];
+        for (kind, want_type, want_interval) in cases {
+            let tags = vec!["z:1".to_string(), "a:2".to_string()];
+            let series = Series::point("otlp.m", kind, 5.0, 1_700_000_000, tags.clone(), 19);
+            let got = &series.to_protobuf().series[0];
+            assert_eq!(got.metric, "otlp.m", "{kind:?}");
+            assert_eq!(got.type_.value(), want_type, "{kind:?}");
+            assert_eq!(got.interval, want_interval, "{kind:?}");
+            assert_eq!(got.points[0].value, 5.0, "{kind:?}");
+            assert_eq!(got.points[0].timestamp, 1_700_000_000, "{kind:?}");
+            assert_eq!(got.tags, tags, "{kind:?}");
+            assert_eq!(got.source_type_name, "", "{kind:?}");
+            let origin = got.metadata.origin.as_ref().unwrap();
+            assert_eq!(
+                (
+                    origin.origin_product,
+                    origin.origin_category,
+                    origin.origin_service
+                ),
+                (19, 0, 0),
+                "{kind:?}"
+            );
         }
     }
 }
