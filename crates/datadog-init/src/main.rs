@@ -37,7 +37,7 @@ async fn main() {
     // Go runs as a sidecar when it gets no arguments.
     let span_modifier = datadog_trace_agent::trace_processor::SpanModifier {
         origin: tags::origin(&workload).to_string(),
-        tags: tags::trace_tags(&workload, args.is_empty(), env),
+        tags: tags::trace_agent_tags(tags::trace_tags(&workload, args.is_empty(), env), env),
     };
     let api_key = std::env::var("DD_API_KEY").unwrap_or_default();
     let api_key = api_key.trim();
@@ -47,7 +47,7 @@ async fn main() {
         );
         (None, None, None)
     } else {
-        let agent = core::Agent::start(&workload, span_modifier)
+        let agent = core::Agent::start(&workload, span_modifier, tags::function_tags(env))
             .inspect_err(|e| error!("datadog-init: trace agent not started: {e}"))
             .ok();
         let metric_tags = tags::MetricTags::new(&workload, args.is_empty(), env);

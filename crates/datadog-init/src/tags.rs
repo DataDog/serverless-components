@@ -32,6 +32,26 @@ pub fn trace_tags(
     tags
 }
 
+/// Go's `MakeTraceAgentTags`: the span tags, plus `_dd.compute_stats:1` (ask the backend to
+/// compute stats) when `DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS` parses as true.
+pub fn trace_agent_tags(
+    mut tags: HashMap<String, String>,
+    get: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    if crate::metrics::parse_bool(get("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS").as_deref()) {
+        tags.insert("_dd.compute_stats".to_string(), "1".to_string());
+    }
+    tags
+}
+
+/// Go's `FunctionTags`: unified service tags and configured tags, no cloud or version tags.
+/// The trace agent sends them sorted as the tracer payload's `_dd.tags.function`.
+pub fn function_tags(get: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
+    let mut tags = unified_service_tags(&get);
+    tags.extend(configured_tags(&get));
+    tags
+}
+
 /// Go's high-cardinality tags, kept off the agent's DogStatsD tags (`MakeMetricAgentTags`).
 const HIGH_CARDINALITY: [&str; 11] = [
     "container_id",
@@ -316,6 +336,48 @@ mod tests {
             for (k, v) in want {
                 assert_eq!(got.get(*k).map(String::as_str), *v, "{vars:?} {k}");
             }
+        }
+    }
+
+    #[test]
+    fn trace_agent_and_function_tags() {
+        // (env) -> (_dd.compute_stats, function tags)
+        type Case<'a> = (Env<'a>, Option<&'a str>, &'a [(&'a str, &'a str)]);
+        let cases: [Case; 4] = [
+            (&[], None, &[]),
+            (
+                &[("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "true")],
+                Some("1"),
+                &[],
+            ),
+            (
+                &[("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "yes")],
+                None,
+                &[],
+            ),
+            (
+                &[
+                    ("DD_SERVERLESS_INIT_ENABLE_BACKEND_TRACE_STATS", "T"),
+                    ("DD_ENV", "Prod"),
+                    ("DD_TAGS", "Team:A"),
+                    ("CONTAINER_APP_NAME", "App"),
+                ],
+                Some("1"),
+                &[("env", "prod"), ("team", "a")],
+            ),
+        ];
+        for (vars, compute_stats, function) in cases {
+            let got = trace_agent_tags(HashMap::new(), lookup(vars));
+            assert_eq!(
+                got.get("_dd.compute_stats").map(String::as_str),
+                compute_stats,
+                "{vars:?}"
+            );
+            let want: BTreeMap<String, String> = function
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(sorted(function_tags(lookup(vars))), want, "{vars:?}");
         }
     }
 

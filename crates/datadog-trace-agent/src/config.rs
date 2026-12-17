@@ -109,6 +109,14 @@ impl Tags {
         }
     }
 
+    /// Tags built by the caller (datadog-init builds Go's function tags).
+    pub fn from_map(tags: HashMap<String, String>) -> Self {
+        Self {
+            tags,
+            function_tags_string: OnceLock::new(),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             tags: HashMap::new(),

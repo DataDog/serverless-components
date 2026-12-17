@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use datadog_trace_agent::{
     aggregator::TraceAggregator,
-    config::Config,
+    config::{Config, Tags},
     env_verifier, mini_agent, proxy_flusher, stats_flusher, stats_processor,
     trace_flusher::{ServerlessTraceFlusher, TraceFlusher},
     trace_processor::{self, SpanModifier},
@@ -59,10 +59,13 @@ impl Agent {
     pub fn start(
         workload: &Workload,
         span_modifier: SpanModifier,
+        function_tags: std::collections::HashMap<String, String>,
     ) -> Result<Agent, Box<dyn std::error::Error>> {
         // libdd-trace-utils has no Container Apps type yet. AzureSpringApp is the
         // closest: no cloud metadata call and no function tags.
         let mut config = Config::new_for_env(workload.app_name(), EnvironmentType::AzureSpringApp)?;
+        // Go's tracer payload modifier sends these as `_dd.tags.function`.
+        config.tags = Tags::from_map(function_tags);
         config.profiling_extra_tags = Some(profile_tags(&span_modifier.tags));
         config.span_modifier = Some(span_modifier);
         // Go serverless-init 1.13.0's /info: trace-agent version 7.86.1, P0s may be dropped.

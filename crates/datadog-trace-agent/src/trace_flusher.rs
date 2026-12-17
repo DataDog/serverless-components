@@ -130,12 +130,17 @@ fn idx_agent_payload(send_data: &SendData, config: &Config) -> Option<Vec<u8>> {
         error!("Only v0.7 trace payloads can be flushed; dropping traces");
         return None;
     };
+    // Go's `_dd.origin` global tag (datadog-init's span modifier) always sets the chunk origin.
+    let origin = config.span_modifier.as_ref().map(|m| m.origin.as_str());
     let agent_payload = pb::AgentPayload {
         host_name: String::new(),
         env: config.env.clone(),
         target_tps: GO_PRIORITY_TARGET_TPS,
         error_tps: config.error_sampler.target_tps,
-        idx_tracer_payloads: payloads.iter().map(idx::convert).collect(),
+        idx_tracer_payloads: payloads
+            .iter()
+            .map(|p| idx::convert_with_origin(p, origin))
+            .collect(),
         ..Default::default()
     };
     Some(agent_payload.encode_to_vec())

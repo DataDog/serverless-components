@@ -320,14 +320,29 @@ fn convert_chunk(
 
 /// Go's `ConvertToIdx`: one idx payload per tracer payload. Chunks with no spans are dropped.
 pub fn convert(payload: &pb::TracerPayload) -> idx::TracerPayload {
+    convert_with_origin(payload, None)
+}
+
+/// [`convert`], then every chunk's origin set to `origin` when given, as Go's `_dd.origin`
+/// global tag does after the receiver's conversion (overriding a promoted span origin).
+pub fn convert_with_origin(
+    payload: &pb::TracerPayload,
+    origin: Option<&str>,
+) -> idx::TracerPayload {
     let mut t = StringTable::new();
     let mut attributes = string_attrs(&payload.tags, &mut t);
     let mut chunk_promoted = ChunkPromoted::default();
-    let chunks = payload
+    let mut chunks: Vec<idx::TraceChunk> = payload
         .chunks
         .iter()
         .filter_map(|c| convert_chunk(c, &mut t, &mut chunk_promoted))
         .collect();
+    if let Some(origin) = origin {
+        let r = t.add(origin);
+        for c in &mut chunks {
+            c.origin_ref = r;
+        }
+    }
     let or = |r: u32, fallback: u32| if r == 0 { fallback } else { r };
     let env_ref = or(t.add(&payload.env), chunk_promoted.env);
     let hostname_ref = or(t.add(&payload.hostname), chunk_promoted.hostname);
@@ -606,6 +621,17 @@ mod tests {
         ];
         for c in cases {
             assert!((c.check)(&convert(&c.input)), "case failed: {}", c.name);
+        }
+    }
+
+    #[test]
+    fn origin_override_beats_promoted_span_origin() {
+        let mut c = chunk(vec![span(1, 0, &[("_dd.origin", "tracer")], &[])]);
+        c.origin = "chunk".into();
+        let p = payload(vec![c]);
+        for (origin, want) in [(None, "tracer"), (Some("containerapp"), "containerapp")] {
+            let got = convert_with_origin(&p, origin);
+            assert_eq!(str_of(&got, got.chunks[0].origin_ref), want, "{origin:?}");
         }
     }
 }
