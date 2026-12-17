@@ -19,8 +19,8 @@ use dogstatsd::{
     api_key::ApiKeyFactory,
     constants::CONTEXTS,
     datadog::{
-        DdDdUrl, DdUrl, MetricsIntakeUrlPrefix, MetricsIntakeUrlPrefixOverride, RetryStrategy,
-        Series, SeriesFormat, Site,
+        DdDdUrl, MetricsIntakeUrlPrefix, MetricsIntakeUrlPrefixOverride, RetryStrategy, Series,
+        SeriesFormat,
     },
     dogstatsd::{DogStatsD, DogStatsDConfig, GoMessageOptions},
     flusher::{Flusher, FlusherConfig},
@@ -91,7 +91,7 @@ impl Metrics {
         ) {
             let prefix = match url {
                 None => main.clone(),
-                Some(url) => match additional_prefix(&url) {
+                Some(url) => match agent_url_prefix(&url) {
                     Ok(prefix) => prefix,
                     Err(e) => {
                         error!("datadog-init: additional endpoint {url} not used: {e}");
@@ -412,9 +412,9 @@ fn endpoints(
     out
 }
 
-/// An additional endpoint's URL prefix. Go puts its version in Datadog's `app.` hosts
+/// An endpoint's URL prefix. Go puts its version in Datadog's `app.` hosts
 /// (`AddAgentVersionToDomain`); other URLs are used as given.
-fn additional_prefix(url: &str) -> Result<MetricsIntakeUrlPrefix, Box<dyn std::error::Error>> {
+fn agent_url_prefix(url: &str) -> Result<MetricsIntakeUrlPrefix, Box<dyn std::error::Error>> {
     let re = regex::Regex::new(
         r"^(https?://)app((?:\.mrf)?\.(?:[a-z]{2,}\d{1,2}\.)?(?:datad(?:oghq|0g)\.(?:com|eu)|ddog-gov\.com)\.?(?::\d+)?(?:/.*)?)$",
     )?;
@@ -440,18 +440,12 @@ fn dogstatsd_tags(user: Option<&str>, agent: &HashMap<String, String>) -> String
     all.join(",")
 }
 
-/// `DD_DD_URL` (or `DD_URL`) beats `DD_SITE`.
+/// Go's main endpoint as the forwarder uses it: `DD_DD_URL` (or `DD_URL`), else
+/// `https://app.<DD_SITE>`, with Go's version in Datadog `app.` hosts.
 pub(crate) fn intake_url_prefix(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<MetricsIntakeUrlPrefix, Box<dyn std::error::Error>> {
-    let non_empty = |k: &str| get(k).filter(|v| !v.is_empty());
-    let dd_url = non_empty("DD_URL").map(DdUrl::new).transpose()?;
-    let dd_dd_url = non_empty("DD_DD_URL").map(DdDdUrl::new).transpose()?;
-    let site = Site::new(non_empty("DD_SITE").unwrap_or_else(|| DEFAULT_SITE.to_string()))?;
-    Ok(MetricsIntakeUrlPrefix::new(
-        Some(site),
-        MetricsIntakeUrlPrefixOverride::maybe_new(dd_url, dd_dd_url),
-    )?)
+    agent_url_prefix(&go_main_url(get))
 }
 
 /// Go's namespace, namespace exclusions and metric filter list. Lists are space-separated; an
@@ -649,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn additional_prefix_adds_go_version_to_datadog_hosts() {
+    fn agent_url_prefix_adds_go_version_to_datadog_hosts() {
         let cases = [
             (
                 "https://app.datadoghq.eu",
@@ -663,7 +657,7 @@ mod tests {
             ("http://fakeintake:80", "http://fakeintake:80"),
         ];
         for (url, want) in cases {
-            assert_eq!(additional_prefix(url).unwrap().to_string(), want, "{url}");
+            assert_eq!(agent_url_prefix(url).unwrap().to_string(), want, "{url}");
         }
     }
 
@@ -734,8 +728,11 @@ mod tests {
     #[test]
     fn intake_url() {
         let cases: [(&[(&str, &str)], &str); 3] = [
-            (&[], "https://api.datadoghq.com"),
-            (&[("DD_SITE", "datadoghq.eu")], "https://api.datadoghq.eu"),
+            (&[], "https://7-86-1-app.agent.datadoghq.com"),
+            (
+                &[("DD_SITE", "datadoghq.eu")],
+                "https://7-86-1-app.agent.datadoghq.eu",
+            ),
             (
                 &[
                     ("DD_SITE", "datadoghq.eu"),
