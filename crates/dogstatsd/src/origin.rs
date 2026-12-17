@@ -20,6 +20,7 @@ const AWS_LAMBDA_PREFIX: &str = "aws.lambda";
 const GOOGLE_CLOUD_RUN_PREFIX: &str = "gcp.run";
 const AZURE_FUNCTIONS_PREFIX: &str = "azure.functions";
 const AZURE_CONTAINER_APP_PREFIXES: [&str; 2] = ["azure.app_containerapps", "azure.containerapp"];
+const AZURE_APP_SERVICE_PREFIXES: [&str; 2] = ["azure.app_services", "azure.appservice"];
 const JVM_PREFIX: &str = "jvm.";
 const RUNTIME_PREFIX: &str = "runtime.";
 
@@ -92,6 +93,7 @@ impl Metric {
                 || metric_prefix == GOOGLE_CLOUD_RUN_PREFIX
                 || metric_prefix == AZURE_FUNCTIONS_PREFIX
                 || AZURE_CONTAINER_APP_PREFIXES.contains(&metric_prefix.as_str())
+                || AZURE_APP_SERVICE_PREFIXES.contains(&metric_prefix.as_str())
             {
                 OriginService::ServerlessEnhanced
             } else {
@@ -299,6 +301,39 @@ mod tests {
             origin.origin_service,
             OriginService::ServerlessCustom as u32
         );
+    }
+
+    #[test]
+    fn test_find_metric_origin_azure_app_service_enhanced() {
+        let tags = SortedTags::parse("origin:appservice").unwrap();
+        // (name, origin service)
+        let cases = [
+            (
+                "azure.app_services.enhanced.cold_start",
+                OriginService::ServerlessEnhanced,
+            ),
+            (
+                "azure.appservice.enhanced.shutdown",
+                OriginService::ServerlessEnhanced,
+            ),
+            ("my.custom", OriginService::ServerlessCustom),
+        ];
+        for (name, service) in cases {
+            let metric = Metric {
+                id: 0,
+                name: name.into(),
+                value: MetricValue::Gauge(1.0),
+                tags: Some(tags.clone()),
+                timestamp: 0,
+            };
+            let origin = metric.find_origin(tags.clone()).unwrap();
+            assert_eq!(
+                origin.origin_category,
+                OriginCategory::AppServicesMetrics as u32,
+                "{name}"
+            );
+            assert_eq!(origin.origin_service, service as u32, "{name}");
+        }
     }
 
     #[test]
