@@ -13,6 +13,7 @@ pub mod env_verifier;
 pub mod http_utils;
 pub mod idx;
 pub mod mini_agent;
+pub mod otlp;
 pub mod peer_tags;
 pub mod proxy_flusher;
 pub mod receiver;

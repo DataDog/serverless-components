@@ -138,6 +138,18 @@ impl Agent {
             proxy_flusher: Arc::new(proxy_flusher::ProxyFlusher::new(Arc::clone(&config))),
         };
 
+        // Go's embedded OTel pipeline, when an OTLP receiver endpoint is set (HTTP only here).
+        if let Some(endpoint) =
+            get("DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT").filter(|e| !e.is_empty())
+        {
+            let port = config.dd_apm_receiver_port;
+            tokio::spawn(async move {
+                if let Err(e) = datadog_trace_agent::otlp::serve(endpoint, port).await {
+                    error!("datadog-init: OTLP receiver stopped: {e}");
+                }
+            });
+        }
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             if let Err(e) = agent.start_mini_agent(shutdown_rx, concentrator_task).await {

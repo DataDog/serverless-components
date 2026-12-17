@@ -96,54 +96,86 @@ impl TraceFlusher for ServerlessTraceFlusher {
 
         // Retries are handled internally by SendData::send()
         for coalesced_traces in trace_utils::coalesce_send_data(traces) {
-            let Some(body) = idx_agent_payload(&coalesced_traces, &self.config) else {
-                continue;
-            };
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/x-protobuf"),
-            );
-            let result = send_with_retry(
-                &http_client,
-                coalesced_traces.get_target(),
-                body,
-                &headers,
-                &RetryStrategy::default(),
-                CompressionStrategy::Zstd { level: 0 },
-            )
-            .await;
-            match result {
-                Ok(_) => debug!("Successfully flushed traces"),
-                Err(e) => {
-                    error!("Error sending trace: {e:?}");
+            for body in agent_payloads(&coalesced_traces, &self.config) {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-protobuf"),
+                );
+                let result = send_with_retry(
+                    &http_client,
+                    coalesced_traces.get_target(),
+                    body,
+                    &headers,
+                    &RetryStrategy::default(),
+                    CompressionStrategy::Zstd { level: 0 },
+                )
+                .await;
+                match result {
+                    Ok(_) => debug!("Successfully flushed traces"),
+                    Err(e) => {
+                        error!("Error sending trace: {e:?}");
+                    }
                 }
             }
         }
     }
 }
 
-/// Go's v1 trace writer payload: an `AgentPayload` of idx tracer payloads with an empty
-/// hostname, the agent's env, and the samplers' target TPS. `None` when there is nothing to send.
-fn idx_agent_payload(send_data: &SendData, config: &Config) -> Option<Vec<u8>> {
+/// Go's trace writer payloads: an `AgentPayload` with an empty hostname, the agent's env and
+/// the samplers' target TPS. Payloads from the OTLP receiver (tracer version `otlp-*`) go
+/// through Go's legacy pipeline and writer (pb tracer payloads, with the agent version);
+/// the others through the v1 one (idx tracer payloads). Empty when there is nothing to send.
+fn agent_payloads(send_data: &SendData, config: &Config) -> Vec<Vec<u8>> {
     let TracerPayloadCollection::V07(payloads) = send_data.get_payloads() else {
         error!("Only v0.7 trace payloads can be flushed; dropping traces");
-        return None;
+        return Vec::new();
     };
     // Go's `_dd.origin` global tag (datadog-init's span modifier) always sets the chunk origin.
     let origin = config.span_modifier.as_ref().map(|m| m.origin.as_str());
-    let agent_payload = pb::AgentPayload {
+    let (legacy, v1): (Vec<&pb::TracerPayload>, Vec<&pb::TracerPayload>) =
+        payloads.iter().partition(|p| {
+            p.tracer_version
+                .starts_with(crate::otlp::TRACER_VERSION_PREFIX)
+        });
+    let base = || pb::AgentPayload {
         host_name: String::new(),
         env: config.env.clone(),
         target_tps: GO_PRIORITY_TARGET_TPS,
         error_tps: config.error_sampler.target_tps,
-        idx_tracer_payloads: payloads
-            .iter()
-            .map(|p| idx::convert_with_origin(p, origin))
-            .collect(),
         ..Default::default()
     };
-    Some(agent_payload.encode_to_vec())
+    let mut bodies = Vec::new();
+    if !v1.is_empty() {
+        let p = pb::AgentPayload {
+            idx_tracer_payloads: v1
+                .iter()
+                .map(|p| idx::convert_with_origin(p, origin))
+                .collect(),
+            ..base()
+        };
+        bodies.push(p.encode_to_vec());
+    }
+    if !legacy.is_empty() {
+        let p = pb::AgentPayload {
+            agent_version: config.info_version.clone().unwrap_or_default(),
+            tracer_payloads: legacy
+                .into_iter()
+                .map(|p| {
+                    let mut p = p.clone();
+                    if let Some(origin) = origin {
+                        for c in &mut p.chunks {
+                            c.origin = origin.to_string();
+                        }
+                    }
+                    p
+                })
+                .collect(),
+            ..base()
+        };
+        bodies.push(p.encode_to_vec());
+    }
+    bodies
 }
 
 /// Go's default `apm_config.target_traces_per_second`, reported as the payload's target TPS.

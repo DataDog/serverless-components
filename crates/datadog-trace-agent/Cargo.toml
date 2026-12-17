@@ -47,6 +47,7 @@ prost = "0.14.1"
 rmp-serde = "1.1.1"
 http-body = "1"
 regex = "1"
+opentelemetry-proto = { version = "=0.33.0", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
 
 [dev-dependencies]
 datadog-mock-intake = { path = "../datadog-mock-intake" }

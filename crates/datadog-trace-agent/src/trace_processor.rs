@@ -162,9 +162,13 @@ impl TraceChunkProcessor for ChunkProcessor {
                 &self.config.env_type,
             ),
         }
+        // datadog-init (a span modifier) adds Go serverless-init's tags only.
+        let enrich = self.config.span_modifier.is_none();
         for span in chunk.spans.iter_mut() {
-            trace_utils::enrich_span_with_mini_agent_metadata(span, &self.mini_agent_metadata);
-            trace_utils::enrich_span_with_azure_function_metadata(span);
+            if enrich {
+                trace_utils::enrich_span_with_mini_agent_metadata(span, &self.mini_agent_metadata);
+                trace_utils::enrich_span_with_azure_function_metadata(span);
+            }
             if let EnvironmentType::CloudFunction = &self.config.env_type {
                 trace_utils::enrich_span_with_google_cloud_function_metadata(
                     span,
