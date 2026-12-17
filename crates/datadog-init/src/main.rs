@@ -7,6 +7,7 @@
 
 #[cfg(test)]
 mod cases;
+mod cgroup;
 mod core;
 mod enhanced;
 mod lifecycle;
