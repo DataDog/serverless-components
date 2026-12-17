@@ -6,8 +6,8 @@
 //! distributions without count/sum metrics, summary quantiles as gauges, cumulative monotonic
 //! sums as deltas with `initial_cumulative_monotonic_value: auto`, instrumentation scope tags).
 //! Each point is its own series stamped with the point's time; nothing goes through the
-//! aggregator. Not ported: host and cloud sources from resource attributes, the `otel.` prefix
-//! and runtime metric remapping, the cache TTL.
+//! aggregator. Metric names are kept (Go's metric remapping feature gate is off). Not ported:
+//! host and cloud sources from resource attributes, the cache TTL.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -1229,6 +1229,7 @@ mod tests {
         let mut t = Translator::new(NOW - 10_000_000_000);
         let out = t.map(&shapes()).unwrap();
         let want = vec![
+            ("system.parity".to_string(), Kind::Gauge, 1.0, with(&[])),
             (
                 "parity.otlp.gauge".to_string(),
                 Kind::Gauge,
