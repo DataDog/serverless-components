@@ -7,7 +7,7 @@ use hyper::{
     Response, StatusCode, header,
     http::{self, HeaderMap},
 };
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use serde_json::json;
 use std::error::Error;
 use tracing::{debug, error};
@@ -132,7 +132,7 @@ mod tests {
     use hyper::HeaderMap;
     use hyper::StatusCode;
     use hyper::header;
-    use libdd_common::http_common;
+    use libdd_networking::http_common;
 
     use super::verify_request_content_length;
 

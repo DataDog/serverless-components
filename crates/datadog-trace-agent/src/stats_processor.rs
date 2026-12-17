@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use async_trait::async_trait;
 use http_body_util::BodyExt;
 use hyper::{StatusCode, http};
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use tokio::sync::mpsc::Sender;
 use tracing::debug;
 
@@ -110,8 +110,9 @@ mod tests {
     use crate::config::{Config, Tags};
     use crate::peer_tags::peer_tag_keys;
     use crate::stats_processor::{ServerlessStatsProcessor, StatsProcessor};
-    use libdd_common::{Endpoint, http_common};
+    use libdd_networking::http_common;
     use libdd_trace_utils::trace_utils;
+    use libdd_types::Endpoint;
 
     fn create_test_config(agent_stats_computation_enabled: bool) -> Config {
         Config {
@@ -124,23 +125,18 @@ mod tests {
             proxy_request_retry_backoff_base_ms: 100,
             verify_env_timeout_ms: 100,
             enqueue_permit_timeout_secs: 2,
-            trace_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/traces"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            trace_stats_intake: Endpoint {
-                url: hyper::Uri::from_static("https://trace.agent.notdog.com/stats"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
-            dsm_intake: Endpoint {
-                url: hyper::Uri::from_static(
-                    "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
-                ),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            trace_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/traces",
+            ))
+            .with_api_key("dummy_api_key"),
+            trace_stats_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/stats",
+            ))
+            .with_api_key("dummy_api_key"),
+            dsm_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://trace.agent.notdog.com/api/v0.1/pipeline_stats",
+            ))
+            .with_api_key("dummy_api_key"),
             dd_site: "datadoghq.com".to_string(),
             dd_apm_receiver_port: 8126,
             #[cfg(any(all(windows, feature = "windows-pipes"), test))]
@@ -152,11 +148,10 @@ mod tests {
             os: "linux".to_string(),
             obfuscation_config: ObfuscationConfig::new_from_env().unwrap(),
             proxy_url: None,
-            profiling_intake: Endpoint {
-                url: hyper::Uri::from_static("https://proxy.agent.notdog.com/proxy"),
-                api_key: Some("dummy_api_key".into()),
-                ..Default::default()
-            },
+            profiling_intake: Endpoint::from_url(hyper::Uri::from_static(
+                "https://proxy.agent.notdog.com/proxy",
+            ))
+            .with_api_key("dummy_api_key"),
             tags: Tags::from_env_string("env:test,service:my-service"),
             env: "test-env".to_string(),
             peer_tags: peer_tag_keys().unwrap(),

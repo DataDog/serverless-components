@@ -479,8 +479,8 @@ dependencies = [
  "datadog-opentelemetry",
  "dogstatsd",
  "figment",
- "libdd-trace-obfuscation",
- "libdd-trace-utils",
+ "libdd-trace-obfuscation 13.0.0",
+ "libdd-trace-utils 17.0.0",
  "log",
  "serde",
  "serde-aux",
@@ -514,7 +514,7 @@ dependencies = [
  "datadog-trace-agent",
  "dogstatsd",
  "libc",
- "libdd-trace-utils",
+ "libdd-trace-utils 17.0.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -602,11 +602,11 @@ dependencies = [
  "libdd-library-config",
  "libdd-remote-config",
  "libdd-sampling",
- "libdd-shared-runtime",
- "libdd-telemetry",
+ "libdd-shared-runtime 8.0.0",
+ "libdd-telemetry 12.0.0",
  "libdd-tinybytes",
  "libdd-trace-model",
- "libdd-trace-utils",
+ "libdd-trace-utils 16.0.0",
  "opentelemetry",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
@@ -649,7 +649,7 @@ dependencies = [
  "datadog-metrics-collector",
  "datadog-trace-agent",
  "dogstatsd",
- "libdd-trace-utils",
+ "libdd-trace-utils 17.0.0",
  "metadata",
  "reqwest",
  "serde_json",
@@ -696,10 +696,12 @@ dependencies = [
  "libdd-capabilities-impl",
  "libdd-common",
  "libdd-library-config",
- "libdd-trace-obfuscation",
+ "libdd-networking",
+ "libdd-trace-obfuscation 13.0.0",
  "libdd-trace-protobuf",
- "libdd-trace-stats",
- "libdd-trace-utils",
+ "libdd-trace-stats 14.0.0",
+ "libdd-trace-utils 17.0.0",
+ "libdd-types",
  "prost",
  "reqwest",
  "rmp-serde",
@@ -1640,16 +1642,18 @@ dependencies = [
 
 [[package]]
 name = "libdd-capabilities-impl"
-version = "9.0.0"
+version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e8eca6041d5a63754d507f8ac5583a2c1be9bb1a79aaf0bf5b3843c7c65c410"
+checksum = "ee03f19d1f9d6703c7d11e8cfccb62979a16b7056ceacdd3700a22535eb8eafe"
 dependencies = [
  "anyhow",
  "bytes",
  "http",
  "http-body-util",
  "libdd-capabilities",
- "libdd-common",
+ "libdd-networking",
+ "libdd-process-utils",
+ "libdd-types",
  "tokio",
 ]
 
@@ -1682,8 +1686,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tower-service",
- "webpki-root-certs",
- "webpki-roots 1.0.10",
  "windows-sys 0.52.0",
 ]
 
@@ -1710,13 +1712,13 @@ dependencies = [
  "libdd-data-pipeline-core",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
- "libdd-shared-runtime",
- "libdd-telemetry",
+ "libdd-shared-runtime 8.0.0",
+ "libdd-telemetry 12.0.0",
  "libdd-tinybytes",
- "libdd-trace-obfuscation",
+ "libdd-trace-obfuscation 12.0.0",
  "libdd-trace-protobuf",
- "libdd-trace-stats",
- "libdd-trace-utils",
+ "libdd-trace-stats 13.0.0",
+ "libdd-trace-utils 16.0.0",
  "prost",
  "rand 0.8.6",
  "rmp-serde",
@@ -1741,18 +1743,18 @@ dependencies = [
  "http",
  "libdd-capabilities",
  "libdd-common",
- "libdd-trace-obfuscation",
- "libdd-trace-stats",
- "libdd-trace-utils",
+ "libdd-trace-obfuscation 12.0.0",
+ "libdd-trace-stats 13.0.0",
+ "libdd-trace-utils 16.0.0",
  "serde_json",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "libdd-ddsketch"
-version = "1.1.4"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dd02b4bd64a7fe7871c85fc1a00b37971da6ec248499d08a1daed59de810ff6"
+checksum = "96945c980cc9729a26c3354b46af7f7547f2868a2d5cef173086c8ec9d14c8d8"
 dependencies = [
  "prost",
 ]
@@ -1768,17 +1770,36 @@ dependencies = [
  "cadence",
  "http",
  "libdd-common",
- "libdd-shared-runtime",
+ "libdd-shared-runtime 8.0.0",
  "serde",
  "tokio",
  "tracing",
 ]
 
 [[package]]
-name = "libdd-library-config"
-version = "5.0.1"
+name = "libdd-env"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "acd8d640c921896ba2e93e250323de2891709d66b037578e9b95e613a127651e"
+checksum = "fd9f6058603951e6a4bf8627b3786a0d4096daac0c7b96fa6cd924ef99f0f288"
+
+[[package]]
+name = "libdd-host-identity"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f67eda1e906ba7811651cd1607b73b7908dad5c3e66b97cd2ce69bf114492e3"
+dependencies = [
+ "http",
+ "libc",
+ "libdd-env",
+ "libdd-regex",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "libdd-library-config"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84b83139cb4a7afd7564a47946e66c47babd0c608029e63cb904063e04083936"
 dependencies = [
  "anyhow",
  "libc",
@@ -1789,6 +1810,56 @@ dependencies = [
  "rmp-serde",
  "serde",
  "yaml_serde",
+]
+
+[[package]]
+name = "libdd-networking"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c9f1d42dcf16007e1bc28adf02e30660cfe12f648c81c03463a428aa796ff4a"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "libdd-process-utils",
+ "libdd-types",
+ "libdd-weak-waker",
+ "pin-project",
+ "rustls",
+ "rustls-platform-verifier",
+ "thiserror 2.0.18",
+ "tokio",
+ "tower-service",
+ "webpki-root-certs",
+ "webpki-roots 1.0.10",
+]
+
+[[package]]
+name = "libdd-process-utils"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "582c6d218c945d59cbefe64c9e520469936e43b6786066eabc62f122f5093e82"
+dependencies = [
+ "libc",
+ "nix",
+ "thiserror 2.0.18",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "libdd-regex"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb74be0acea39d469b6d10400b77e730b61ba9789b857ab4802fa5aaecd9b63c"
+dependencies = [
+ "regex",
 ]
 
 [[package]]
@@ -1855,6 +1926,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "libdd-shared-runtime"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03ac2fed2045177e33a1ef0d099ce12023e8cc66b200f5d29591db8e0994b134"
+dependencies = [
+ "async-trait",
+ "futures",
+ "futures-util",
+ "libdd-capabilities",
+ "libdd-capabilities-impl",
+ "libdd-regex",
+ "libdd-types",
+ "libdd-weak-waker",
+ "tokio",
+ "tracing",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "libdd-telemetry"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1871,7 +1961,7 @@ dependencies = [
  "libdd-capabilities",
  "libdd-common",
  "libdd-ddsketch",
- "libdd-shared-runtime",
+ "libdd-shared-runtime 8.0.0",
  "serde",
  "serde_json",
  "strum",
@@ -1886,10 +1976,45 @@ dependencies = [
 ]
 
 [[package]]
-name = "libdd-tinybytes"
-version = "1.2.0"
+name = "libdd-telemetry"
+version = "13.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13cc057099a83139204f195f8af629c82b1aa6f89fef18de449d767901e79fa6"
+checksum = "603f2350d2f5ef5dedd1de79c4f54a82a9af9e21da215e19af8fe489366e7cb8"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures",
+ "hashbrown 0.17.1",
+ "http",
+ "libc",
+ "libdd-capabilities",
+ "libdd-ddsketch",
+ "libdd-host-identity",
+ "libdd-networking",
+ "libdd-shared-runtime 9.0.0",
+ "libdd-types",
+ "serde",
+ "serde-json-core",
+ "serde_json",
+ "strum",
+ "strum_macros",
+ "sys-info",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "web-time",
+ "winver",
+]
+
+[[package]]
+name = "libdd-tinybytes"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a870823d24fd80c84b6ca028d70d66f348d072d585b9559c3d8859a2b766c28"
 dependencies = [
  "libdd-trace-model",
  "serde",
@@ -1897,17 +2022,18 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-model"
-version = "1.0.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5f9e207fa4eb1f2b8dbedf2b687706968341addd7092b57d8ad5b6d6c51d15a"
+checksum = "82f88d3aee54e9e3069116c4f52178b3bd9126cedcd57c28600ce33964431e6a"
 
 [[package]]
 name = "libdd-trace-normalization"
-version = "4.3.1"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31ceafaba82e03add2e5b95a101c13c6a212b5712fe22d87b19b1e5e297610c8"
+checksum = "87458c278e61391adb4bf8d4dfe6ffd654a067cac3baa0f7db8892a302e51bf3"
 dependencies = [
  "anyhow",
+ "libdd-trace-model",
  "libdd-trace-protobuf",
 ]
 
@@ -1922,7 +2048,27 @@ dependencies = [
  "libdd-common",
  "libdd-trace-model",
  "libdd-trace-protobuf",
- "libdd-trace-utils",
+ "libdd-trace-utils 16.0.0",
+ "log",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "libdd-trace-obfuscation"
+version = "13.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acf64bd49dedef224cbcdf204c893dd36faf1a958115c50ea344777bb49a054b"
+dependencies = [
+ "anyhow",
+ "fluent-uri",
+ "libdd-env",
+ "libdd-regex",
+ "libdd-trace-model",
+ "libdd-trace-protobuf",
+ "libdd-trace-utils 17.0.0",
  "log",
  "percent-encoding",
  "serde",
@@ -1932,13 +2078,27 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-protobuf"
-version = "5.1.1"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "393dffe95ff0982bcd5fb6a92fbf245791483115ea7ce1e49004c5b3e52ce75c"
+checksum = "4460be844471ae04ff8630d406123700a8340ab63295c4f40fd6bdb000a3ca58"
 dependencies = [
+ "libdd-trace-model",
  "prost",
  "serde",
  "serde_bytes",
+]
+
+[[package]]
+name = "libdd-trace-semantics"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "614c9ed1eeba38948e82ece65429a9eb80e52cbc3ab0455a2e38a0909c3daca1"
+dependencies = [
+ "libdd-trace-model",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1958,11 +2118,41 @@ dependencies = [
  "libdd-common",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
- "libdd-shared-runtime",
- "libdd-telemetry",
- "libdd-trace-obfuscation",
+ "libdd-shared-runtime 8.0.0",
+ "libdd-telemetry 12.0.0",
+ "libdd-trace-obfuscation 12.0.0",
  "libdd-trace-protobuf",
- "libdd-trace-utils",
+ "libdd-trace-utils 16.0.0",
+ "rmp-serde",
+ "serde",
+ "tokio",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "libdd-trace-stats"
+version = "14.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02dc486d979925903a7b3580c74ae4a663a70ace7621e8154ea67e907c9ae84e"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "async-trait",
+ "futures",
+ "hashbrown 0.17.1",
+ "http",
+ "libdd-capabilities",
+ "libdd-capabilities-impl",
+ "libdd-ddsketch",
+ "libdd-shared-runtime 9.0.0",
+ "libdd-telemetry 13.0.0",
+ "libdd-trace-model",
+ "libdd-trace-obfuscation 13.0.0",
+ "libdd-trace-protobuf",
+ "libdd-trace-semantics",
+ "libdd-trace-utils 17.0.0",
+ "libdd-types",
  "rmp-serde",
  "serde",
  "tokio",
@@ -1975,6 +2165,46 @@ name = "libdd-trace-utils"
 version = "16.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a247012a16d7d04c1a132cb7f7e91e52154bbb9f9eb63c3f50fc5de1243ff13c"
+dependencies = [
+ "allocator-api2",
+ "anyhow",
+ "base64",
+ "bytes",
+ "crossbeam-channel",
+ "futures",
+ "getrandom 0.2.17",
+ "hashbrown 0.17.1",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "indexmap",
+ "itoa",
+ "libdd-capabilities",
+ "libdd-common",
+ "libdd-tinybytes",
+ "libdd-trace-model",
+ "libdd-trace-normalization",
+ "libdd-trace-protobuf",
+ "prost",
+ "rand 0.8.6",
+ "rmp",
+ "rmp-serde",
+ "rmpv",
+ "rustc-hash",
+ "serde",
+ "serde-transcode",
+ "serde_json",
+ "thin-vec",
+ "thread_local",
+ "tracing",
+]
+
+[[package]]
+name = "libdd-trace-utils"
+version = "17.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5ebd450552394d5a136fa234ecc0d6979c28fcaf1dba002b9f6b35991ce83b5"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -1996,12 +2226,14 @@ dependencies = [
  "indexmap",
  "itoa",
  "libdd-capabilities",
- "libdd-capabilities-impl",
- "libdd-common",
+ "libdd-host-identity",
+ "libdd-networking",
+ "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-model",
  "libdd-trace-normalization",
  "libdd-trace-protobuf",
+ "libdd-types",
  "prost",
  "rand 0.8.6",
  "rmp",
@@ -2018,6 +2250,30 @@ dependencies = [
  "urlencoding",
  "zrip",
  "zstd",
+]
+
+[[package]]
+name = "libdd-types"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57cecf3b23be027f454ccfa7fd5d7f3f6056e97f5aeda5e301b15c8365ed6a54"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "const_format",
+ "hex",
+ "http",
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
+name = "libdd-weak-waker"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e32a5cc1b17d47daa7943bb9d9299a8394e84a828dd368a6b6470b2c3ce70a38"
+dependencies = [
+ "futures-util",
 ]
 
 [[package]]
@@ -2124,7 +2380,7 @@ dependencies = [
  "datadog-fips",
  "httpmock",
  "libdd-common",
- "libdd-trace-utils",
+ "libdd-trace-utils 17.0.0",
  "reqwest",
  "serde_json",
  "tokio",
@@ -3183,6 +3439,16 @@ dependencies = [
  "serde",
  "serde-value",
  "serde_json",
+]
+
+[[package]]
+name = "serde-json-core"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b81787e655bd59cecadc91f7b6b8651330b2be6c33246039a65e5cd6f4e0828"
+dependencies = [
+ "ryu",
+ "serde",
 ]
 
 [[package]]
@@ -4661,37 +4927,43 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zrip"
-version = "0.6.0"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "964fe9f1ea10a0d183fc143a7525266cbe16978883dbe304725da34b314c04cf"
+checksum = "304e9e995447808b8ba1f681ea74baca5e191bf0dfd9dbaea5b43c9a63f20331"
 dependencies = [
- "zrip-core",
+ "zrip-core 0.12.2",
  "zrip-decode",
  "zrip-encode",
 ]
 
 [[package]]
 name = "zrip-core"
-version = "0.6.0"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbc201ba56175f86e67cc88bdaf1a7af9c061815c7dde719c7a6a1ed5aaa186b"
+checksum = "d6f789c9240e5a64ff37eed92fa5c0e32082b20f99d10ea9cb5b29ab58be9184"
+
+[[package]]
+name = "zrip-core"
+version = "0.14.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e844454a6c680b855f29249030f9720e692571916eafdcf588fa8a50bc7354a0"
 
 [[package]]
 name = "zrip-decode"
-version = "0.6.0"
+version = "0.8.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "038f795e49887bdeaab197fff84c8165644484a98dc3f2354e5df3d2e5f4f978"
+checksum = "4c09a43cbae5bad296f5e4f1960f91a78fc8273ff64afad8e69d13eb63b9a657"
 dependencies = [
- "zrip-core",
+ "zrip-core 0.14.7",
 ]
 
 [[package]]
 name = "zrip-encode"
-version = "0.6.0"
+version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3dfdcbb503db2045716492d5ab31cd82f2852d0d93d8edf6a9235653d9da685"
+checksum = "9760a87786b6c32271cc3a21e4fe247649ed2217d1f6f1666c9f3003729ada5f"
 dependencies = [
- "zrip-core",
+ "zrip-core 0.12.2",
 ]
 
 [[package]]

@@ -60,26 +60,14 @@ pub fn configure_mock_endpoints(config: &mut Config, mock_server_url: &str) {
     let dsm_url = format!("{}/api/v0.1/pipeline_stats", mock_server_url);
     let profiling_url = format!("{}/api/v2/profile", mock_server_url);
 
-    config.trace_intake = libdd_common::Endpoint {
-        url: trace_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.trace_stats_intake = libdd_common::Endpoint {
-        url: stats_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.dsm_intake = libdd_common::Endpoint {
-        url: dsm_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
-    config.profiling_intake = libdd_common::Endpoint {
-        url: profiling_url.parse().unwrap(),
-        api_key: Some("test-api-key".into()),
-        ..Default::default()
-    };
+    config.trace_intake =
+        libdd_types::Endpoint::from_url(trace_url.parse().unwrap()).with_api_key("test-api-key");
+    config.trace_stats_intake =
+        libdd_types::Endpoint::from_url(stats_url.parse().unwrap()).with_api_key("test-api-key");
+    config.dsm_intake =
+        libdd_types::Endpoint::from_url(dsm_url.parse().unwrap()).with_api_key("test-api-key");
+    config.profiling_intake = libdd_types::Endpoint::from_url(profiling_url.parse().unwrap())
+        .with_api_key("test-api-key");
     config.trace_flush_interval_secs = 1;
     config.stats_flush_interval_secs = 1;
 }

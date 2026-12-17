@@ -5,7 +5,7 @@
 
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::test_utils::create_test_json_span;
 use serde_json::json;

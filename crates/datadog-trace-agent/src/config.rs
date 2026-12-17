@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::peer_tags::peer_tag_keys;
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
@@ -321,26 +321,18 @@ impl Config {
             #[cfg(any(all(windows, feature = "windows-pipes"), test))]
             dd_dogstatsd_windows_pipe_name,
             dd_site,
-            trace_intake: Endpoint {
-                url: hyper::Uri::from_str(&trace_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            trace_stats_intake: Endpoint {
-                url: hyper::Uri::from_str(&trace_stats_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            dsm_intake: Endpoint {
-                url: hyper::Uri::from_str(&dsm_intake_url).unwrap(),
-                api_key: Some(api_key.clone()),
-                ..Default::default()
-            },
-            profiling_intake: Endpoint {
-                url: hyper::Uri::from_str(&profiling_intake_url).unwrap(),
-                api_key: Some(api_key),
-                ..Default::default()
-            },
+            trace_intake: Endpoint::from_url(hyper::Uri::from_str(&trace_intake_url).unwrap())
+                .with_api_key(api_key.clone()),
+            trace_stats_intake: Endpoint::from_url(
+                hyper::Uri::from_str(&trace_stats_intake_url).unwrap(),
+            )
+            .with_api_key(api_key.clone()),
+            dsm_intake: Endpoint::from_url(hyper::Uri::from_str(&dsm_intake_url).unwrap())
+                .with_api_key(api_key.clone()),
+            profiling_intake: Endpoint::from_url(
+                hyper::Uri::from_str(&profiling_intake_url).unwrap(),
+            )
+            .with_api_key(api_key),
             obfuscation_config,
             proxy_url: env::var("DD_PROXY_HTTPS")
                 .or_else(|_| env::var("HTTPS_PROXY"))
@@ -425,7 +417,7 @@ mod tests {
                     trace_utils::EnvironmentType::AzureSpringApp
                 );
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "http://fakeintake:80/api/v0.2/traces"
                 );
             },
@@ -459,15 +451,15 @@ mod tests {
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.2/traces"
                 );
                 assert_eq!(
-                    config.trace_stats_intake.url,
+                    config.trace_stats_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.2/stats"
                 );
                 assert_eq!(
-                    config.dsm_intake.url,
+                    config.dsm_intake.url(),
                     "https://trace.agent.datadoghq.com/api/v0.1/pipeline_stats"
                 );
             },
@@ -497,7 +489,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.trace_intake.url, expected_url);
+                assert_eq!(config.trace_intake.url(), expected_url);
             },
         );
     }
@@ -525,7 +517,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.trace_stats_intake.url, expected_url);
+                assert_eq!(config.trace_stats_intake.url(), expected_url);
             },
         );
     }
@@ -545,15 +537,15 @@ mod tests {
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
                 assert_eq!(
-                    config.trace_intake.url,
+                    config.trace_intake.url(),
                     "http://127.0.0.1:3333/api/v0.2/traces"
                 );
                 assert_eq!(
-                    config.trace_stats_intake.url,
+                    config.trace_stats_intake.url(),
                     "http://127.0.0.1:3333/api/v0.2/stats"
                 );
                 assert_eq!(
-                    config.dsm_intake.url,
+                    config.dsm_intake.url(),
                     "http://127.0.0.1:3333/api/v0.1/pipeline_stats"
                 );
             },
@@ -583,7 +575,7 @@ mod tests {
                 let config_res = config::Config::new();
                 assert!(config_res.is_ok());
                 let config = config_res.unwrap();
-                assert_eq!(config.dsm_intake.url, expected_url);
+                assert_eq!(config.dsm_intake.url(), expected_url);
             },
         );
     }

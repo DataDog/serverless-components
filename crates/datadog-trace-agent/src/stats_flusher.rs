@@ -28,7 +28,7 @@ async fn send_stats_payload(config: &Arc<Config>, payload: pb::StatsPayload) {
     match stats_utils::send_stats_payload::<NativeHttpClient>(
         serialized,
         &config.trace_stats_intake,
-        config.trace_stats_intake.api_key.as_ref().unwrap(),
+        config.trace_stats_intake.api_key().as_ref().unwrap(),
     )
     .await
     {

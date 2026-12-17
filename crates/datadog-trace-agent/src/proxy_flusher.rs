@@ -54,8 +54,8 @@ impl ProxyRequestKind {
 
     pub fn intake_url(self, config: &Config) -> String {
         match self {
-            ProxyRequestKind::DataStreams => config.dsm_intake.url.to_string(),
-            ProxyRequestKind::Profiling => config.profiling_intake.url.to_string(),
+            ProxyRequestKind::DataStreams => config.dsm_intake.url().to_string(),
+            ProxyRequestKind::Profiling => config.profiling_intake.url().to_string(),
         }
     }
 }
@@ -97,8 +97,8 @@ impl ProxyFlusher {
 
     fn api_key_for_kind(&self, kind: ProxyRequestKind) -> Option<&str> {
         match kind {
-            ProxyRequestKind::DataStreams => self.config.dsm_intake.api_key.as_deref(),
-            ProxyRequestKind::Profiling => self.config.profiling_intake.api_key.as_deref(),
+            ProxyRequestKind::DataStreams => self.config.dsm_intake.api_key(),
+            ProxyRequestKind::Profiling => self.config.profiling_intake.api_key(),
         }
     }
 

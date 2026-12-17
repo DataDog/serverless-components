@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use http_body_util::BodyExt;
 use hyper::{Method, Request};
 use libdd_common::azure_app_services;
-use libdd_common::http_common;
+use libdd_networking::http_common;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -359,7 +359,7 @@ async fn ensure_azure_function_environment(
 mod tests {
     use async_trait::async_trait;
     use hyper::{Response, StatusCode, body::Bytes};
-    use libdd_common::http_common;
+    use libdd_networking::http_common;
     use libdd_trace_utils::trace_utils;
     use serde_json::json;
     use serial_test::serial;

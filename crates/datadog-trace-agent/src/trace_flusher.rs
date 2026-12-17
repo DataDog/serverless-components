@@ -10,8 +10,8 @@ use http_body_util::BodyExt;
 use libdd_capabilities::http::{HttpClientCapability, HttpError};
 use libdd_capabilities::{MaybeSend, Request, Response, SleepCapability};
 use libdd_capabilities_impl::NativeSleepCapability;
-use libdd_common::connector::Connector;
-use libdd_common::http_common::{self, Body, GenericHttpClient};
+use libdd_networking::connector::Connector;
+use libdd_networking::http_common::{self, Body, GenericHttpClient};
 use libdd_trace_utils::trace_utils;
 use libdd_trace_utils::trace_utils::SendData;
 
