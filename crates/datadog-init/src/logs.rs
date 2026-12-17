@@ -46,7 +46,8 @@ pub struct Captured {
 pub enum Origin<'a> {
     Stdout,
     Stderr,
-    File(&'a Path),
+    /// A tailed file, with the tags its multiline pipeline added to this log.
+    File(&'a Path, &'a [&'static str]),
 }
 
 /// Go's `isEnabled`: only `DD_LOGS_ENABLED=true`, in any case, turns on stdout/stderr capture.
@@ -122,14 +123,15 @@ impl Shaper {
         let (status, service) = match origin {
             Origin::Stdout => ("info", Some(self.stdout_service.clone())),
             Origin::Stderr => ("error", Some(self.stdout_service.clone())),
-            Origin::File(_) => ("info", self.file_service.clone()),
+            Origin::File(..) => ("info", self.file_service.clone()),
         };
         let ddtags = self
             .tags_cache
             .get_or_init(|| {
                 let mut tags = self.base_tags.clone();
-                if let Origin::File(path) = origin {
+                if let Origin::File(path, extra) = origin {
                     tags.extend(file_tags(path));
+                    tags.extend(extra.iter().map(|t| (*t).to_string()));
                 }
                 tags.join(",")
             })
@@ -271,7 +273,11 @@ impl Logs {
         };
 
         if let Some(pattern) = tail_path(workload, &get) {
-            tailer::start(&pattern, tailer::scan_period(&get), Arc::clone(&shaper));
+            tailer::start(
+                &pattern,
+                tailer::Config::from_env(&get),
+                Arc::clone(&shaper),
+            );
         }
 
         // Go's batch strategy: send every `batch_wait` on a fixed ticker, and as soon as a

@@ -2,24 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Auto multiline detection for tailed files, ported from the Go Agent's
-//! `pkg/logs/internal/decoder/preprocessor` with its defaults: a line whose first 60 bytes look
-//! like a timestamp (tokenizer + token graph, threshold 0.5) starts a group; a JSON object line
-//! stands alone; other lines join the open group with a literal `\n` (backslash, n). Groups
-//! flush on the next start or alone line, or 1 s after the last line. Each output is trimmed.
-//! Not ported: multi-line JSON aggregation, Go stack trace aggregation, user samples.
+//! `pkg/logs/internal/decoder/preprocessor` with its settings. Each line goes through multi-line
+//! JSON aggregation, then Go stack trace aggregation, then a labeler: user samples, the JSON
+//! detector (a JSON object line stands alone) and the timestamp detector (tokenizer + token
+//! graph over the first bytes) decide whether a line starts a group, stands alone, or joins the
+//! open group. Groups are joined with a literal `\n` (backslash, n), flush on the next start or
+//! alone line, or once nothing was added for the aggregation timeout. Each output is trimmed.
+//! With `DD_LOGS_CONFIG_AUTO_MULTI_LINE_DETECTION=false` every line is its own log.
+//! Not ported: the legacy (v1) detector and truncation of lines over the max message size.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use regex::bytes::Regex;
+use serde::Deserialize;
+use tracing::debug;
 
-/// Go's `logs_config.aggregation_timeout`.
-pub const FLUSH_TIMEOUT: Duration = Duration::from_millis(1000);
-/// Go's `logs_config.auto_multi_line.tokenizer_max_input_bytes`.
-const TOKENIZER_MAX_BYTES: usize = 60;
-const MATCH_THRESHOLD: f64 = 0.5;
+use crate::json_aggregator::{JsonAggregator, JsonOutput};
+use crate::metrics::parse_bool;
+use crate::stack_trace::{StackTraceAggregator, Trace};
+
+pub const ESCAPED_LINE_FEED: &[u8] = b"\\n";
+/// Go's `logs_config.max_message_size_bytes`.
+const MAX_MESSAGE_SIZE: usize = 900_000;
 const MINIMUM_TOKEN_LENGTH: usize = 8;
-const ESCAPED_LINE_FEED: &[u8] = b"\\n";
+/// Go's default match threshold for a user sample.
+const SAMPLE_MATCH_THRESHOLD: f64 = 0.75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Label {
@@ -28,71 +36,402 @@ enum Label {
     Aggregate,
 }
 
-/// Combines lines into logs. Feed lines with [`Combiner::push`]; call [`Combiner::flush_due`]
-/// regularly.
-#[derive(Default)]
-pub struct Combiner {
-    bucket: Vec<Vec<u8>>,
+/// A user sample: a token sample or a regex, and the label it gives.
+#[derive(Debug)]
+struct Sample {
+    matcher: Matcher,
+    label: Label,
+}
+
+#[derive(Debug)]
+enum Matcher {
+    Tokens(Vec<u8>, f64),
+    Regex(Regex),
+}
+
+/// The `logs_config.auto_multi_line*` settings.
+#[derive(Debug)]
+pub struct Settings {
+    auto: bool,
+    json_aggregation: bool,
+    tag_aggregated_json: bool,
+    go_stack_traces: bool,
+    tag_multi_line: bool,
+    json_detection: bool,
+    /// The timestamp detector's threshold, when it is on.
+    datetime_threshold: Option<f64>,
+    /// 0 is no limit.
+    tokenizer_max_bytes: usize,
+    samples: Vec<Sample>,
+    flush_timeout: Duration,
+}
+
+/// Go's `GetBool` on an env var: unset or empty is the default, a bad value is false.
+fn env_bool(get: &impl Fn(&str) -> Option<String>, key: &str, default: bool) -> bool {
+    match get(key).filter(|v| !v.is_empty()) {
+        Some(v) => parse_bool(Some(&v)),
+        None => default,
+    }
+}
+
+/// Go's `GetInt`/`GetFloat64` on an env var: unset or empty is the default, a bad value is 0.
+fn env_num<T: std::str::FromStr + Default>(
+    get: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: T,
+) -> T {
+    match get(key).filter(|v| !v.is_empty()) {
+        Some(v) => v.parse().unwrap_or_default(),
+        None => default,
+    }
+}
+
+impl Settings {
+    pub fn from_env(get: &impl Fn(&str) -> Option<String>) -> Self {
+        let key = |k: &str| format!("DD_LOGS_CONFIG_AUTO_MULTI_LINE_{k}");
+        let auto = env_bool(get, "DD_LOGS_CONFIG_AUTO_MULTI_LINE_DETECTION", true)
+            || env_bool(
+                get,
+                "DD_LOGS_CONFIG_EXPERIMENTAL_AUTO_MULTI_LINE_DETECTION",
+                false,
+            );
+        let legacy = env_bool(
+            get,
+            "DD_LOGS_CONFIG_FORCE_AUTO_MULTI_LINE_DETECTION_V1",
+            false,
+        ) || ["SAMPLE_SIZE", "MATCH_THRESHOLD", "MATCH_TIMEOUT"]
+            .iter()
+            .any(|k| get(&key(&format!("DEFAULT_{k}"))).is_some_and(|v| !v.is_empty()));
+        if auto && legacy {
+            debug!("datadog-init: legacy auto multiline detection is not supported");
+        }
+        let parsers = get(&key("STACK_TRACE_PARSERS"));
+        Self {
+            auto,
+            json_aggregation: env_bool(get, &key("ENABLE_JSON_AGGREGATION"), true),
+            tag_aggregated_json: env_bool(get, &key("TAG_AGGREGATED_JSON"), false),
+            go_stack_traces: parsers
+                .as_deref()
+                .is_none_or(|p| p.split_whitespace().any(|n| n == "go")),
+            tag_multi_line: env_bool(get, "DD_LOGS_CONFIG_TAG_MULTI_LINE_LOGS", true),
+            json_detection: env_bool(get, &key("ENABLE_JSON_DETECTION"), true),
+            datetime_threshold: env_bool(get, &key("ENABLE_DATETIME_DETECTION"), true)
+                .then(|| env_num(get, &key("TIMESTAMP_DETECTOR_MATCH_THRESHOLD"), 0.5)),
+            tokenizer_max_bytes: usize::try_from(env_num::<i64>(
+                get,
+                &key("TOKENIZER_MAX_INPUT_BYTES"),
+                60,
+            ))
+            .unwrap_or_default(),
+            samples: samples(
+                get(&key("DETECTION_CUSTOM_SAMPLES")).as_deref(),
+                get(&key("EXTRA_PATTERNS")).as_deref(),
+            ),
+            flush_timeout: Duration::from_millis(
+                u64::try_from(env_num::<i64>(
+                    get,
+                    "DD_LOGS_CONFIG_AGGREGATION_TIMEOUT",
+                    1000,
+                ))
+                .unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSample {
+    #[serde(default)]
+    sample: String,
+    match_threshold: Option<f64>,
+    #[serde(default)]
+    regex: String,
+    label: Option<String>,
+}
+
+/// Go's `NewUserSamples`: the JSON list of custom samples, then each extra pattern as a regex
+/// sample. Invalid entries are skipped; a list that doesn't parse gives no custom samples.
+fn samples(custom: Option<&str>, extra_patterns: Option<&str>) -> Vec<Sample> {
+    let mut raw: Vec<RawSample> = custom
+        .filter(|c| !c.is_empty())
+        .and_then(|c| {
+            serde_json::from_str(c)
+                .inspect_err(|e| debug!("datadog-init: bad custom multiline samples: {e}"))
+                .ok()
+        })
+        .unwrap_or_default();
+    raw.extend(
+        extra_patterns
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|p| RawSample {
+                sample: String::new(),
+                match_threshold: None,
+                regex: p.to_string(),
+                label: None,
+            }),
+    );
+    raw.into_iter()
+        .filter_map(|r| {
+            let matcher = if !r.sample.is_empty() {
+                let threshold = r.match_threshold.unwrap_or(SAMPLE_MATCH_THRESHOLD);
+                if threshold <= 0.0 || threshold > 1.0 {
+                    return None;
+                }
+                Matcher::Tokens(tokenize(r.sample.as_bytes()), threshold)
+            } else if !r.regex.is_empty() {
+                Matcher::Regex(Regex::new(&format!("^{}", r.regex)).ok()?)
+            } else {
+                return None;
+            };
+            let label = match r.label.as_deref() {
+                None | Some("start_group") => Label::StartGroup,
+                Some("no_aggregate") => Label::NoAggregate,
+                Some("aggregate") => Label::Aggregate,
+                Some(_) => return None,
+            };
+            Some(Sample { matcher, label })
+        })
+        .collect()
+}
+
+/// Go's `tokenizer.IsMatch`: the first `min(len)` tokens agree at least `round(threshold * n)`
+/// times.
+fn is_match(a: &[u8], b: &[u8], threshold: f64) -> bool {
+    let count = a.len().min(b.len());
+    if count == 0 {
+        return a.len() == b.len();
+    }
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let required = (threshold * count as f64).round() as i64;
+    let matches = a.iter().zip(b).filter(|(x, y)| x == y).count();
+    required <= 0 || i64::try_from(matches).is_ok_and(|m| m >= required)
+}
+
+impl Settings {
+    /// Go's labeler: user samples, then the JSON detector, then the timestamp detector.
+    fn label(&self, line: &[u8]) -> Label {
+        static JSON: LazyLock<Option<Regex>> =
+            LazyLock::new(|| Regex::new(r#"^\s*\{\s*["}]"#).ok());
+        let cap = match self.tokenizer_max_bytes {
+            0 => line.len(),
+            n => line.len().min(n),
+        };
+        let tokens = tokenize(&line[..cap]);
+        for s in &self.samples {
+            let hit = match &s.matcher {
+                Matcher::Regex(re) => re.is_match(line),
+                Matcher::Tokens(sample, threshold) => is_match(sample, &tokens, *threshold),
+            };
+            if hit {
+                return s.label;
+            }
+        }
+        if self.json_detection && JSON.as_ref().is_some_and(|re| re.is_match(line)) {
+            return Label::NoAggregate;
+        }
+        match self.datetime_threshold {
+            Some(t) if TOKEN_GRAPH.match_probability(&tokens) > t => Label::StartGroup,
+            _ => Label::Aggregate,
+        }
+    }
+}
+
+/// A log out of the pipeline, with the tags Go adds to it (`multiline:...`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Log {
+    pub content: Vec<u8>,
+    pub tags: Vec<&'static str>,
+}
+
+/// A line between stages: `multi_line` once an earlier stage combined it.
+struct Msg {
+    content: Vec<u8>,
+    multi_line: bool,
+    tags: Vec<&'static str>,
+}
+
+impl AsRef<[u8]> for Msg {
+    fn as_ref(&self) -> &[u8] {
+        &self.content
+    }
+}
+
+impl Msg {
+    fn line(content: Vec<u8>) -> Self {
+        Self {
+            content,
+            multi_line: false,
+            tags: Vec::new(),
+        }
+    }
+}
+
+/// One file's multiline pipeline. Feed lines with [`Pipeline::push`]; call
+/// [`Pipeline::flush_due`] regularly.
+pub struct Pipeline {
+    settings: Arc<Settings>,
+    json: Option<JsonAggregator>,
+    stack: Option<StackTraceAggregator<Msg>>,
+    bucket: Vec<Msg>,
+    bucket_len: usize,
     last_push: Option<Instant>,
 }
 
-impl Combiner {
+impl Pipeline {
+    pub fn new(settings: Arc<Settings>) -> Self {
+        let json = (settings.auto && settings.json_aggregation)
+            .then(|| JsonAggregator::new(MAX_MESSAGE_SIZE));
+        let stack = (settings.auto && settings.go_stack_traces)
+            .then(|| StackTraceAggregator::new(MAX_MESSAGE_SIZE));
+        Self {
+            settings,
+            json,
+            stack,
+            bucket: Vec::new(),
+            bucket_len: 0,
+            last_push: None,
+        }
+    }
+
     /// Adds a line (without its `\n`) and returns the logs it completes.
-    pub fn push(&mut self, line: Vec<u8>, now: Instant) -> Vec<Vec<u8>> {
+    pub fn push(&mut self, line: Vec<u8>, now: Instant) -> Vec<Log> {
         self.last_push = Some(now);
-        let label = if line.is_empty() {
-            Label::Aggregate
-        } else {
-            label(&line)
+        let msgs = match self.json.as_mut() {
+            None => vec![Msg::line(line)],
+            Some(json) => match json.process(line) {
+                JsonOutput::Lines(lines) => lines.into_iter().map(Msg::line).collect(),
+                JsonOutput::Aggregated(content) => vec![Msg {
+                    content,
+                    multi_line: false,
+                    tags: if self.settings.tag_aggregated_json {
+                        vec!["aggregated_json:true"]
+                    } else {
+                        Vec::new()
+                    },
+                }],
+            },
         };
         let mut out = Vec::new();
-        match label {
-            Label::NoAggregate => {
-                out.extend(self.flush());
-                out.push(trim(&line));
-            }
-            Label::Aggregate if self.bucket.is_empty() => out.push(trim(&line)),
-            Label::StartGroup => {
-                out.extend(self.flush());
-                self.bucket.push(line);
-            }
-            Label::Aggregate => self.bucket.push(line),
+        for m in msgs {
+            self.stack_stage(m, &mut out);
         }
         out
     }
 
-    /// The open group, once nothing was added for [`FLUSH_TIMEOUT`].
-    pub fn flush_due(&mut self, now: Instant) -> Option<Vec<u8>> {
+    /// Everything buffered, once nothing was added for the aggregation timeout.
+    pub fn flush_due(&mut self, now: Instant) -> Vec<Log> {
         let due = self
             .last_push
-            .is_some_and(|t| now.duration_since(t) >= FLUSH_TIMEOUT);
-        if due { self.flush() } else { None }
+            .is_some_and(|t| now.duration_since(t) >= self.settings.flush_timeout);
+        if due { self.flush() } else { Vec::new() }
     }
 
-    fn flush(&mut self) -> Option<Vec<u8>> {
-        if self.bucket.is_empty() {
-            return None;
+    /// Everything buffered, stage by stage.
+    pub fn flush(&mut self) -> Vec<Log> {
+        let mut out = Vec::new();
+        let pending = self.json.as_mut().map(JsonAggregator::flush);
+        for line in pending.unwrap_or_default() {
+            self.stack_stage(Msg::line(line), &mut out);
         }
-        let joined = std::mem::take(&mut self.bucket).join(ESCAPED_LINE_FEED);
-        Some(trim(&joined))
+        let traces = self.stack.as_mut().map(StackTraceAggregator::flush);
+        for t in traces.unwrap_or_default() {
+            self.label_stage(self.trace_msg(t), &mut out);
+        }
+        out.extend(self.flush_bucket());
+        out
+    }
+
+    fn trace_msg(&self, t: Trace<Msg>) -> Msg {
+        match t {
+            Trace::Line(m) => m,
+            Trace::Combined(content) => Msg {
+                content,
+                multi_line: true,
+                tags: if self.settings.tag_multi_line {
+                    vec!["multiline:go_stack"]
+                } else {
+                    Vec::new()
+                },
+            },
+        }
+    }
+
+    fn stack_stage(&mut self, m: Msg, out: &mut Vec<Log>) {
+        let traces = match self.stack.as_mut() {
+            Some(stack) => stack.process(m),
+            None => vec![Trace::Line(m)],
+        };
+        for t in traces {
+            self.label_stage(self.trace_msg(t), out);
+        }
+    }
+
+    /// Go's `combiningAggregator`, after labeling.
+    fn label_stage(&mut self, m: Msg, out: &mut Vec<Log>) {
+        let label = if m.multi_line || !self.settings.auto {
+            Label::NoAggregate
+        } else if m.content.is_empty() {
+            Label::Aggregate
+        } else {
+            self.settings.label(&m.content)
+        };
+        match label {
+            Label::NoAggregate => {
+                out.extend(self.flush_bucket());
+                out.push(single(m));
+            }
+            Label::Aggregate if self.bucket.is_empty() => out.push(single(m)),
+            Label::StartGroup => {
+                out.extend(self.flush_bucket());
+                // The raw line counts its newline.
+                let at_limit = m.content.len() + 1 >= MAX_MESSAGE_SIZE;
+                self.add(m);
+                if at_limit {
+                    out.extend(self.flush_bucket());
+                }
+            }
+            Label::Aggregate => {
+                if self.bucket_len + ESCAPED_LINE_FEED.len() + m.content.len() >= MAX_MESSAGE_SIZE {
+                    self.bucket_len = 0;
+                    out.extend(std::mem::take(&mut self.bucket).into_iter().map(single));
+                    out.push(single(m));
+                } else {
+                    self.add(m);
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, m: Msg) {
+        if !self.bucket.is_empty() {
+            self.bucket_len += ESCAPED_LINE_FEED.len();
+        }
+        self.bucket_len += m.content.len();
+        self.bucket.push(m);
+    }
+
+    fn flush_bucket(&mut self) -> Option<Log> {
+        self.bucket_len = 0;
+        let lines = std::mem::take(&mut self.bucket);
+        let parts: Vec<&[u8]> = lines.iter().map(|m| m.content.as_slice()).collect();
+        let content = parts.join(ESCAPED_LINE_FEED);
+        let mut lines = lines.into_iter();
+        let mut tags = lines.next()?.tags;
+        if lines.len() > 0 && self.settings.tag_multi_line {
+            tags.push("multiline:auto_multiline");
+        }
+        Some(Log {
+            content: content.trim_ascii().to_vec(),
+            tags,
+        })
     }
 }
 
-fn trim(b: &[u8]) -> Vec<u8> {
-    b.trim_ascii().to_vec()
-}
-
-/// The labeler with the JSON and timestamp detectors (no user samples configured).
-fn label(line: &[u8]) -> Label {
-    static JSON: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"^\s*\{\s*["}]"#).ok());
-    if JSON.as_ref().is_some_and(|re| re.is_match(line)) {
-        return Label::NoAggregate;
-    }
-    let tokens = tokenize(&line[..line.len().min(TOKENIZER_MAX_BYTES)]);
-    if TOKEN_GRAPH.match_probability(&tokens) > MATCH_THRESHOLD {
-        Label::StartGroup
-    } else {
-        Label::Aggregate
+fn single(m: Msg) -> Log {
+    Log {
+        content: m.content.trim_ascii().to_vec(),
+        tags: m.tags,
     }
 }
 
@@ -405,21 +744,83 @@ impl TokenGraph {
 mod tests {
     use super::*;
 
+    fn settings(env: &[(&str, &str)]) -> Settings {
+        Settings::from_env(&|k: &str| {
+            env.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_string())
+        })
+    }
+
     #[test]
     fn labels_lines() {
-        let cases = [
-            ("2024-01-01 10:00:00 ERROR file-trace", Label::StartGroup),
-            ("2024-03-28T13:45:30.123456Z starting", Label::StartGroup),
-            ("Jan 21 18:20:11 +0000 2024 hello", Label::StartGroup),
-            ("28/Mar/2024:13:45:30 GET /", Label::StartGroup),
-            ("  at a.b(c)", Label::Aggregate),
-            ("file-appended secret-42", Label::Aggregate),
-            ("12:30:2017", Label::Aggregate),
-            ("{\"level\":\"info\"}", Label::NoAggregate),
-            ("  {}", Label::NoAggregate),
+        let samples = r#"[{"regex":"BEGIN"},{"sample":"zz 12 aa","label":"no_aggregate"},
+            {"regex":"(","label":"aggregate"},{"regex":"X","label":"bogus"},
+            {"sample":"y","match_threshold":2}]"#;
+        let env = [
+            (
+                "DD_LOGS_CONFIG_AUTO_MULTI_LINE_DETECTION_CUSTOM_SAMPLES",
+                samples,
+            ),
+            (
+                "DD_LOGS_CONFIG_AUTO_MULTI_LINE_EXTRA_PATTERNS",
+                "EXTRA \\d+x",
+            ),
         ];
-        for (line, want) in cases {
-            assert_eq!(label(line.as_bytes()), want, "{line:?}");
+        let no_datetime = [(
+            "DD_LOGS_CONFIG_AUTO_MULTI_LINE_ENABLE_DATETIME_DETECTION",
+            "false",
+        )];
+        let no_json = [(
+            "DD_LOGS_CONFIG_AUTO_MULTI_LINE_ENABLE_JSON_DETECTION",
+            "false",
+        )];
+        let cases: [(&[(&str, &str)], &str, Label); 15] = [
+            (
+                &[],
+                "2024-01-01 10:00:00 ERROR file-trace",
+                Label::StartGroup,
+            ),
+            (
+                &[],
+                "2024-03-28T13:45:30.123456Z starting",
+                Label::StartGroup,
+            ),
+            (&[], "Jan 21 18:20:11 +0000 2024 hello", Label::StartGroup),
+            (&[], "28/Mar/2024:13:45:30 GET /", Label::StartGroup),
+            (&[], "  at a.b(c)", Label::Aggregate),
+            (&[], "file-appended secret-42", Label::Aggregate),
+            (&[], "12:30:2017", Label::Aggregate),
+            (&[], "{\"level\":\"info\"}", Label::NoAggregate),
+            (&[], "  {}", Label::NoAggregate),
+            (&env, "BEGIN here", Label::StartGroup),
+            (&env, "ab 99 cd", Label::NoAggregate),
+            (&env, "12x", Label::StartGroup),
+            (&env, "  at a.b(c)", Label::Aggregate),
+            (
+                &no_datetime,
+                "2024-01-01 10:00:00 ERROR x",
+                Label::Aggregate,
+            ),
+            (&no_json, "{\"level\":\"info\"}", Label::Aggregate),
+        ];
+        for (env, line, want) in cases {
+            assert_eq!(settings(env).label(line.as_bytes()), want, "{line:?}");
+        }
+        assert_eq!(settings(&env).samples.len(), 4);
+    }
+
+    #[test]
+    fn matches_tokens_like_go() {
+        let cases: [(&[u8], &[u8], f64, bool); 5] = [
+            (&[1, 2, 3, 4], &[1, 2, 3, 9], 0.75, true),
+            (&[1, 2, 3, 4], &[1, 2, 9, 9], 0.75, false),
+            (&[1, 2], &[1, 2, 7, 7, 7], 1.0, true),
+            (&[], &[], 0.5, true),
+            (&[], &[1], 0.5, false),
+        ];
+        for (a, b, t, want) in cases {
+            assert_eq!(is_match(a, b, t), want, "{a:?} {b:?}");
         }
     }
 
@@ -439,12 +840,23 @@ mod tests {
         }
     }
 
+    fn run(env: &[(&str, &str)], lines: &[&str]) -> Vec<(String, Vec<&'static str>)> {
+        let t0 = Instant::now();
+        let mut p = Pipeline::new(Arc::new(settings(env)));
+        let mut out = Vec::new();
+        for line in lines {
+            out.extend(p.push(line.as_bytes().to_vec(), t0));
+        }
+        assert!(p.flush_due(t0 + Duration::from_millis(999)).is_empty());
+        out.extend(p.flush_due(t0 + Duration::from_millis(1000)));
+        out.into_iter()
+            .map(|l| (String::from_utf8(l.content).unwrap(), l.tags))
+            .collect()
+    }
+
     #[test]
     fn combines_groups() {
-        let t0 = Instant::now();
-        let mut c = Combiner::default();
-        let mut out = Vec::new();
-        for line in [
+        let lines = [
             "lone line",
             "2024-01-01 10:00:00 ERROR file-trace",
             "  at a.b(c)",
@@ -452,26 +864,48 @@ mod tests {
             "2024-01-01 10:00:01 INFO file-next",
             "{\"json\":1}",
             "  after json",
-        ] {
-            out.extend(c.push(line.as_bytes().to_vec(), t0));
-        }
-        let pushed_next = c.push(b"2024-01-01 10:00:02 INFO last".to_vec(), t0);
-        assert!(pushed_next.is_empty());
-        assert_eq!(c.flush_due(t0 + Duration::from_millis(999)), None);
-        out.extend(c.flush_due(t0 + FLUSH_TIMEOUT));
-        let out: Vec<String> = out
-            .into_iter()
-            .map(|l| String::from_utf8(l).unwrap())
-            .collect();
+            "{",
+            "  \"pretty\": true",
+            "}",
+            "panic: boom",
+            "",
+            "goroutine 1 [running]:",
+            "main.main()",
+            "\t/app/main.go:5",
+            "2024-01-01 10:00:02 INFO last",
+        ];
+        let ml = vec!["multiline:auto_multiline"];
         assert_eq!(
-            out,
+            run(&[], &lines),
             [
-                "lone line",
-                r"2024-01-01 10:00:00 ERROR file-trace\n  at a.b(c)\n  at d.e(f)",
-                "2024-01-01 10:00:01 INFO file-next",
-                "{\"json\":1}",
-                "after json",
-                "2024-01-01 10:00:02 INFO last",
+                ("lone line".to_string(), vec![]),
+                (
+                    r"2024-01-01 10:00:00 ERROR file-trace\n  at a.b(c)\n  at d.e(f)".to_string(),
+                    ml
+                ),
+                ("2024-01-01 10:00:01 INFO file-next".to_string(), vec![]),
+                ("{\"json\":1}".to_string(), vec![]),
+                ("after json".to_string(), vec![]),
+                ("{\"pretty\":true}".to_string(), vec![]),
+                (
+                    "panic: boom\\n\\ngoroutine 1 [running]:\\nmain.main()\\n\t/app/main.go:5"
+                        .to_string(),
+                    vec!["multiline:go_stack"]
+                ),
+                ("2024-01-01 10:00:02 INFO last".to_string(), vec![]),
+            ]
+        );
+        let off = run(
+            &[("DD_LOGS_CONFIG_AUTO_MULTI_LINE_DETECTION", "false")],
+            &lines[1..4],
+        );
+        let off: Vec<&str> = off.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(
+            off,
+            [
+                "2024-01-01 10:00:00 ERROR file-trace",
+                "at a.b(c)",
+                "at d.e(f)"
             ]
         );
     }
