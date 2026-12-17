@@ -18,6 +18,10 @@ pub enum Destination {
     /// Endpoint: the provided URL.
     /// Headers: `DD-API-KEY` only. Compression is always disabled for OPW.
     ObservabilityPipelinesWorker { url: String },
+
+    /// Ship to a Datadog Logs intake at a full URL (the Agent's `logs_dd_url`), with the same
+    /// headers and compression as [`Destination::Datadog`].
+    DatadogUrl { url: String },
 }
 
 /// Configuration for [`LogFlusher`](crate::flusher::LogFlusher).
