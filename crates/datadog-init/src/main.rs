@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
 
+mod agent_log;
 #[cfg(test)]
 mod cases;
 mod cgroup;
@@ -16,12 +17,13 @@ mod tags;
 mod workload;
 
 use tracing::{error, warn};
-use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() {
-    let filter = EnvFilter::try_from_env("DD_LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Go exits when its logger can't be set up, before it prints anything.
+    if !agent_log::init(std::env::var("DD_LOG_LEVEL").ok().as_deref()) {
+        std::process::exit(1);
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env = |k: &str| std::env::var(k).ok();
