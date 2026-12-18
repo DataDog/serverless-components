@@ -715,20 +715,26 @@ mod tests {
 
     #[test]
     fn parse_metric_no_timestamp() {
-        // *wince* this could be a race condition
-        // we round the timestamp down to a 10s bucket and I want to test now
-        // but if the timestamp rolls over to the next bucket time and the test
-        // is somehow slower than 1s then the test will fail.
-        // come bug me if I wrecked your CI run
+        // The clock can cross a 10s bucket boundary during parse, so accept
+        // the bucket from either side of the call.
+        let bucket_now = || -> i64 {
+            let now: i64 = std::time::UNIX_EPOCH
+                .elapsed()
+                .expect("unable to poll clock, unrecoverable")
+                .as_secs()
+                .try_into()
+                .unwrap_or_default();
+            (now / 10) * 10
+        };
         let input = "page.views:15|c|#env:dev";
+        let before = bucket_now();
         let metric = parse(input).unwrap();
-        let now: i64 = std::time::UNIX_EPOCH
-            .elapsed()
-            .expect("unable to poll clock, unrecoverable")
-            .as_secs()
-            .try_into()
-            .unwrap_or_default();
-        assert_eq!(metric.timestamp, (now / 10) * 10);
+        let after = bucket_now();
+        assert!(
+            metric.timestamp == before || metric.timestamp == after,
+            "timestamp {} not in [{before}, {after}]",
+            metric.timestamp
+        );
     }
 
     #[test]
