@@ -382,7 +382,6 @@ pub async fn main() {
                 }
 
                 if let Some(log_flusher) = log_flusher.as_ref() {
-                    debug!("Flushing log agent");
                     let retry_in = std::mem::take(&mut pending_log_retries);
                     let failed = log_flusher.flush(retry_in).await;
                     if !failed.is_empty() {

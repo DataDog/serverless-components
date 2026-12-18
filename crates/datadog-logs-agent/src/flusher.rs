@@ -89,11 +89,8 @@ impl LogFlusher {
         };
 
         if batches.is_empty() {
-            debug!("no log batches to flush");
             return failed;
         }
-
-        debug!("flushing {} log batch(es)", batches.len());
 
         let (primary_url, primary_use_compression) = self.resolve_endpoint();
 
@@ -220,7 +217,7 @@ impl LogFlusher {
                 }
             };
 
-            match cloned.send().await {
+            let cause = match cloned.send().await {
                 Ok(resp) => {
                     let status = resp.status();
                     // Drain the body so the underlying TCP connection is
@@ -228,7 +225,6 @@ impl LogFlusher {
                     let _ = resp.bytes().await;
 
                     if status.is_success() {
-                        debug!("log batch accepted: {status}");
                         return Ok(());
                     }
 
@@ -251,19 +247,15 @@ impl LogFlusher {
                     }
 
                     // Transient server errors — fall through to retry.
-                    warn!(
-                        "transient error from logs intake: {status} (attempt {attempts}/{MAX_FLUSH_ATTEMPTS})"
-                    );
+                    status.to_string()
                 }
-                Err(e) => {
-                    warn!(
-                        "network error sending log batch (attempt {attempts}/{MAX_FLUSH_ATTEMPTS}): {e}"
-                    );
-                }
-            }
+                Err(e) => format!("{e:?}"),
+            };
 
             if attempts >= MAX_FLUSH_ATTEMPTS {
-                warn!("log batch failed after {attempts} attempts; will retry next flush");
+                warn!(
+                    "log batch failed after {attempts} attempts; last error: {cause}; will retry next flush"
+                );
                 return Err(Box::new(builder));
             }
         }
