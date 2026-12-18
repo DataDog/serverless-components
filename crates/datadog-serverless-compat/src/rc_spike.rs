@@ -92,6 +92,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::new(filter))
         .try_init();
 
+    #[cfg(feature = "fips")]
+    let _ = rustls::crypto::default_fips_provider().install_default();
+    #[cfg(not(feature = "fips"))]
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let site = env::var("DD_SITE").unwrap_or_else(|_| "datadoghq.com".into());

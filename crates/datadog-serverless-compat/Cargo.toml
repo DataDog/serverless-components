@@ -6,7 +6,9 @@ license.workspace = true
 description = "Binary to run trace-agent and dogstatsd servers in Serverless environments"
 
 [features]
-default = []
+default = ["non-fips"]
+fips = ["datadog-fips/fips", "rc-x509-client/fips", "rustls/fips"]
+non-fips = ["rc-x509-client/non-fips", "rustls/ring"]
 windows-pipes = ["datadog-trace-agent/windows-pipes", "dogstatsd/windows-pipes"]
 windows-enhanced-metrics = ["datadog-metrics-collector/windows-enhanced-metrics"]
 
@@ -30,10 +32,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "tracing-log",
 ] }
 zstd = { version = "0.14.3", default-features = false }
-rc-x509-client = { git = "https://github.com/DataDog/libdd-rc", rev = "dafaa233f78bcabb3d1329f81c818ac15ab92890", default-features = false, features = ["non-fips"] }
-rc-x509-proto = { git = "https://github.com/DataDog/libdd-rc", rev = "dafaa233f78bcabb3d1329f81c818ac15ab92890" }
+rc-x509-client = { git = "https://github.com/DataDog/libdd-rc", rev = "3af6ffa7c61a202bffcfc966bea9f1366ace929d", default-features = false }
+rc-x509-proto = { git = "https://github.com/DataDog/libdd-rc", rev = "3af6ffa7c61a202bffcfc966bea9f1366ace929d" }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false }
 futures = "0.3"
 
 [dev-dependencies]
