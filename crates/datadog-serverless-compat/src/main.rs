@@ -319,29 +319,12 @@ pub async fn main() {
     let (log_flusher, _log_aggregator_handle): (Option<LogFlusher>, Option<LogAggregatorHandle>) =
         if dd_logs_enabled {
             debug!("Starting log agent");
-            let receiver = if env_type == EnvironmentType::AzureFunction {
-                let otlp_port = match env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-                    Ok(endpoint) => local_otlp_port(&endpoint)
-                        .map_err(|reason| {
-                            warn!(
-                                "OTEL_EXPORTER_OTLP_ENDPOINT cannot be used for the OTLP logs server: {reason}"
-                            )
-                        })
-                        .ok(),
-                    Err(_) => {
-                        warn!(
-                            "OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure Functions host logs will not be forwarded"
-                        );
-                        None
-                    }
-                };
-                otlp_port.map(|port| LogsListener::Otlp {
-                    port,
-                    base: azure_log_base_fields_from_env(),
-                })
-            } else {
-                Some(LogsListener::Http { port: dd_logs_port })
-            };
+            let receiver = decide_logs_listener(
+                &env_type,
+                env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
+                dd_logs_port,
+                azure_log_base_fields_from_env,
+            );
             match receiver.and_then(|receiver| start_log_agent(dd_api_key, https_proxy, receiver)) {
                 Some((flusher, handle)) => {
                     info!("log agent started");
@@ -676,6 +659,32 @@ fn decide_metrics_components(
     }
 }
 
+/// Chooses the server that feeds the log agent: on Azure Functions the OTLP server, on the port of
+/// OTEL_EXPORTER_OTLP_ENDPOINT, elsewhere the HTTP intake.
+fn decide_logs_listener(
+    env_type: &EnvironmentType,
+    otlp_endpoint: Option<&str>,
+    dd_logs_port: u16,
+    base: impl FnOnce() -> BaseFields,
+) -> Option<LogsListener> {
+    if *env_type != EnvironmentType::AzureFunction {
+        return Some(LogsListener::Http { port: dd_logs_port });
+    }
+    let Some(endpoint) = otlp_endpoint else {
+        warn!(
+            "OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure Functions logs will not be forwarded"
+        );
+        return None;
+    };
+    match local_otlp_port(endpoint) {
+        Ok(port) => Some(LogsListener::Otlp { port, base: base() }),
+        Err(reason) => {
+            warn!("OTEL_EXPORTER_OTLP_ENDPOINT cannot be used for the OTLP logs server: {reason}");
+            None
+        }
+    }
+}
+
 /// Chooses the port of the OTLP logs server from the Functions host's OTEL_EXPORTER_OTLP_ENDPOINT.
 fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
     let url = reqwest::Url::parse(endpoint).map_err(|_| "endpoint is not a valid URL")?;
@@ -979,7 +988,7 @@ mod dogstatsd_port_tests {
 
 #[cfg(test)]
 mod otlp_port_tests {
-    use super::local_otlp_port;
+    use super::{BaseFields, EnvironmentType, LogsListener, decide_logs_listener, local_otlp_port};
 
     #[test]
     fn test_local_otlp_port() {
@@ -1003,6 +1012,36 @@ mod otlp_port_tests {
                 *expected,
                 "case OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_logs_listener() {
+        use EnvironmentType::{AzureFunction, AzureSpringApp, CloudFunction};
+        // (environment, OTEL_EXPORTER_OTLP_ENDPOINT, expected listener and port)
+        let cases = [
+            (
+                AzureFunction,
+                Some("http://127.0.0.1:4317"),
+                Some(("otlp", 4317)),
+            ),
+            (AzureFunction, None, None),
+            (AzureFunction, Some("http://collector:4317"), None),
+            (
+                AzureSpringApp,
+                Some("http://127.0.0.1:4317"),
+                Some(("http", 10517)),
+            ),
+            (CloudFunction, None, Some(("http", 10517))),
+        ];
+        for (env_type, endpoint, expected) in cases {
+            let actual = decide_logs_listener(&env_type, endpoint, 10517, BaseFields::default).map(
+                |listener| match listener {
+                    LogsListener::Http { port } => ("http", port),
+                    LogsListener::Otlp { port, .. } => ("otlp", port),
+                },
+            );
+            assert_eq!(actual, expected, "{env_type:?}, endpoint {endpoint:?}");
         }
     }
 }

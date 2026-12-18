@@ -55,16 +55,8 @@ const DD_SPAN_ID: &str = "dd.span_id";
 /// Nested maps deeper than this are kept as a JSON string
 const MAX_FLATTEN_DEPTH: usize = 10;
 
-/// Attribute names that would duplicate a typed IntakeEntry field when flattened into the JSON object
-const RESERVED_KEYS: [&str; 7] = [
-    "message",
-    "timestamp",
-    "hostname",
-    "service",
-    "ddsource",
-    "ddtags",
-    "status",
-];
+/// Reserved attribute names that would override the log's own fields at intake
+const RESERVED_KEYS: [&str; 5] = ["message", "timestamp", "hostname", "service", "status"];
 
 /// Resource attribute prefixes that are not copied onto the entry
 const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
@@ -237,11 +229,10 @@ fn low_u64(bytes: &[u8]) -> u64 {
 /// Maps one log record to a Datadog entry.
 ///
 /// Differences from the Go agent:
-/// - Resource attributes do not become tags.
+/// - Hostname, service, and tags come from `base`, not from resource attributes.
 /// - The time is the typed timestamp field (ms); the ns value is kept as otel.timestamp.
 /// - An empty status becomes info.
 /// - A status attribute that holds a Functions host result (HOST_STATUS_VALUES) is ignored; otherwise it will be mapped to the wrong level at intake.
-/// - Attributes named like a typed field become `otel.<name>`, or are dropped if that name is taken.
 fn transform(
     record: &LogRecord,
     resource_attrs: &[KeyValue],
@@ -385,6 +376,7 @@ fn transform(
         status = "info".to_string();
     }
 
+    // An attribute that is named like a reserved attribute gets moved to `otel.<name>`
     for key in RESERVED_KEYS {
         if let Some(value) = attrs.remove(key) {
             attrs.entry(format!("otel.{key}")).or_insert(value);
@@ -692,13 +684,19 @@ mod tests {
         }
     }
 
-    /// The entry with the keys of its nested message at the root
+    /// The entry with the keys of its nested message at the root.
+    /// The message must hold the same status as the entry: the intake normalizes only a status inside the message.
     fn flat(entry: &IntakeEntry) -> Value {
-        let mut got = serde_json::to_value(entry).expect("serialize entry");
-        if let Ok(Value::Object(inner)) = serde_json::from_str::<Value>(&entry.message) {
-            got.as_object_mut().expect("object").extend(inner);
-        }
-        got
+        let mut root = serde_json::to_value(entry).expect("serialize entry");
+        let inner: Map<String, Value> =
+            serde_json::from_str(&entry.message).expect("message is a nested JSON object");
+        assert_eq!(
+            inner.get("status"),
+            root.get("status"),
+            "status in the message"
+        );
+        root.as_object_mut().expect("object").extend(inner);
+        root
     }
 
     #[test]
@@ -1135,19 +1133,6 @@ mod tests {
             (json!("c"), json!("1"), json!("S2")),
         ];
         assert_eq!(got, want);
-    }
-
-    #[test]
-    fn translate_puts_the_status_in_the_message() {
-        let record = LogRecord {
-            body: body("plain"),
-            ..Default::default()
-        };
-        let request = request(vec![], InstrumentationScope::default(), record);
-        let entries = translate(&request, NOW_MS, &BaseFields::default());
-        let inner: Value = serde_json::from_str(&entries[0].message).expect("nested message");
-        assert_eq!(inner, json!({"message": "plain", "status": "info"}));
-        assert_eq!(entries[0].status.as_deref(), Some("info"));
     }
 
     #[test]
