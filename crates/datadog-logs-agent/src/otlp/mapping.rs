@@ -1,42 +1,16 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP logs gRPC server and mapping.
-//!
-//! This module receives OTLP log records over gRPC and maps them to Datadog intake entries.
-
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+//! Maps OTLP log records to Datadog intake entries.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
-    LogsService, LogsServiceServer,
-};
-use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsServiceRequest, ExportLogsServiceResponse,
-};
-use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{
-    MetricsService, MetricsServiceServer,
-};
-use opentelemetry_proto::tonic::collector::metrics::v1::{
-    ExportMetricsServiceRequest, ExportMetricsServiceResponse,
-};
-use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{
-    TraceService, TraceServiceServer,
-};
-use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, ExportTraceServiceResponse,
-};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use serde_json::{Map, Value};
-use tonic::transport::Server;
-use tonic::transport::server::TcpIncoming;
-use tonic::{Request, Response, Status};
-use tracing::{debug, error};
+use tracing::debug;
 
-use crate::aggregator::AggregatorHandle;
 use crate::intake_entry::IntakeEntry;
 
 // OTEL* constants specify the keys of the attributes that will be used to preserve the original OpenTelemetry logs attributes
@@ -61,6 +35,7 @@ const RESERVED_KEYS: [&str; 5] = ["message", "timestamp", "hostname", "service",
 /// Resource attribute prefixes that are not copied onto the entry
 const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
 
+// Azure Functions-specific
 /// Values the Functions host puts in `status` for an invocation result or health check
 const HOST_STATUS_VALUES: [&str; 5] = ["Succeeded", "Failed", "Degraded", "Healthy", "Unhealthy"];
 
@@ -433,10 +408,12 @@ pub fn translate(
     entries
 }
 
-/// Host category of worker stdout/stderr lines relayed by the Functions host
+// Azure Functions-specific
+/// Host category for worker stdout/stderr lines, such as a JSON logger writing to stdout
 const CONSOLE_SCOPE: &str = "Host.Function.Console";
 
-/// Whether a scope is the Functions host's category for application logs
+/// Whether a scope carries application logs rather than host logs: worker stdout and stderr
+/// or logs the worker's built-in logger sends to the host (`Function.<name>.User`)
 fn is_app_log_scope(scope: &str) -> bool {
     scope == CONSOLE_SCOPE || (scope.starts_with("Function.") && scope.ends_with(".User"))
 }
@@ -472,172 +449,14 @@ impl BaseFields {
     }
 }
 
-/// Receives OTLP log exports and queues them on the aggregator.
-struct LogsReceiver {
-    handle: AggregatorHandle,
-    base: BaseFields,
-}
-
-#[tonic::async_trait]
-impl LogsService for LogsReceiver {
-    async fn export(
-        &self,
-        request: Request<ExportLogsServiceRequest>,
-    ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let entries = translate(request.get_ref(), now_ms(), &self.base);
-        let count = entries.len();
-        self.handle.insert_batch(entries).map_err(|e| {
-            error!("OTLP logs server: failed to insert {count} log entries: {e}");
-            Status::unavailable(e)
-        })?;
-        Ok(Response::new(ExportLogsServiceResponse {
-            partial_success: None,
-        }))
-    }
-}
-
-/// Accepts trace and metric exports and drops them, so the host's exporters see success.
-struct Discard;
-
-#[tonic::async_trait]
-impl TraceService for Discard {
-    async fn export(
-        &self,
-        _request: Request<ExportTraceServiceRequest>,
-    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        Ok(Response::new(ExportTraceServiceResponse {
-            partial_success: None,
-        }))
-    }
-}
-
-#[tonic::async_trait]
-impl MetricsService for Discard {
-    async fn export(
-        &self,
-        _request: Request<ExportMetricsServiceRequest>,
-    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        Ok(Response::new(ExportMetricsServiceResponse {
-            partial_success: None,
-        }))
-    }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
-/// OTLP/gRPC server on `127.0.0.1` that sends received logs to the aggregator.
-pub struct OtlpLogsServer {
-    incoming: TcpIncoming,
-    handle: AggregatorHandle,
-    base: BaseFields,
-}
-
-impl OtlpLogsServer {
-    /// Binds `127.0.0.1:<port>`, or returns an error if the port is in use.
-    pub fn bind(port: u16, handle: AggregatorHandle, base: BaseFields) -> std::io::Result<Self> {
-        let incoming = TcpIncoming::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
-        Ok(Self {
-            incoming,
-            handle,
-            base,
-        })
-    }
-
-    /// The address the server is bound to
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.incoming.local_addr()
-    }
-
-    /// Serves OTLP exports until the process exits. Logs an error and returns if the server fails.
-    pub async fn serve(self) {
-        let result = Server::builder()
-            .add_service(LogsServiceServer::new(LogsReceiver {
-                handle: self.handle,
-                base: self.base,
-            }))
-            .add_service(TraceServiceServer::new(Discard))
-            .add_service(MetricsServiceServer::new(Discard))
-            .serve_with_incoming(self.incoming)
-            .await;
-        if let Err(e) = result {
-            error!("OTLP logs server stopped: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregator::AggregatorService;
-    use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+    use crate::otlp::test_util::*;
     use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     use opentelemetry_proto::tonic::logs::v1::{ResourceLogs, ScopeLogs};
     use opentelemetry_proto::tonic::resource::v1::Resource;
     use serde_json::json;
-
-    const NOW_MS: i64 = 42;
-
-    fn str_attr(key: &str, value: &str) -> KeyValue {
-        attr(key, any_value::Value::StringValue(value.into()))
-    }
-
-    fn int_attr(key: &str, value: i64) -> KeyValue {
-        attr(key, any_value::Value::IntValue(value))
-    }
-
-    fn double_attr(key: &str, value: f64) -> KeyValue {
-        attr(key, any_value::Value::DoubleValue(value))
-    }
-
-    fn attr(key: &str, value: any_value::Value) -> KeyValue {
-        KeyValue {
-            key: key.into(),
-            value: Some(AnyValue { value: Some(value) }),
-            ..Default::default()
-        }
-    }
-
-    fn map_attr(key: &str, values: Vec<KeyValue>) -> KeyValue {
-        attr(key, any_value::Value::KvlistValue(KeyValueList { values }))
-    }
-
-    fn named_scope(name: &str) -> InstrumentationScope {
-        InstrumentationScope {
-            name: name.into(),
-            ..Default::default()
-        }
-    }
-
-    fn body(text: &str) -> Option<AnyValue> {
-        Some(AnyValue {
-            value: Some(any_value::Value::StringValue(text.into())),
-        })
-    }
-
-    fn request(
-        resource: Vec<KeyValue>,
-        scope: InstrumentationScope,
-        record: LogRecord,
-    ) -> ExportLogsServiceRequest {
-        ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                resource: Some(Resource {
-                    attributes: resource,
-                    ..Default::default()
-                }),
-                scope_logs: vec![ScopeLogs {
-                    scope: Some(scope),
-                    log_records: vec![record],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-        }
-    }
 
     #[test]
     fn double_as_string_table() {
@@ -1187,47 +1006,5 @@ mod tests {
                 base.app_source
             );
         }
-    }
-
-    #[tokio::test]
-    async fn grpc_export_reaches_the_aggregator() {
-        let (service, handle) = AggregatorService::new();
-        tokio::spawn(service.run());
-        let base = BaseFields {
-            service: Some("svc".into()),
-            hostname: Some(String::new()),
-            tags: Some("env:test".into()),
-            ..Default::default()
-        };
-        let server = OtlpLogsServer::bind(0, handle.clone(), base).expect("bind");
-        let addr = server.local_addr().expect("local addr");
-        tokio::spawn(server.serve());
-
-        let mut client = LogsServiceClient::connect(format!("http://{addr}"))
-            .await
-            .expect("connect");
-        let record = LogRecord {
-            severity_text: "Warning".into(),
-            body: body("over grpc"),
-            ..Default::default()
-        };
-        client
-            .export(request(vec![], named_scope("x"), record))
-            .await
-            .expect("export");
-
-        let batches = handle.get_batches().await.expect("batches");
-        assert_eq!(batches.len(), 1);
-        let entries: Vec<Value> = serde_json::from_slice(&batches[0]).expect("json");
-        assert_eq!(entries.len(), 1);
-        let message: Value =
-            serde_json::from_str(entries[0]["message"].as_str().expect("message string"))
-                .expect("message json");
-        assert_eq!(message["message"], "over grpc");
-        assert_eq!(message["otel.scope.name"], "x");
-        assert_eq!(entries[0]["status"], "Warning");
-        assert_eq!(entries[0]["service"], "svc");
-        assert_eq!(entries[0]["hostname"], "");
-        assert_eq!(entries[0]["ddtags"], "env:test");
     }
 }

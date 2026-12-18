@@ -26,7 +26,6 @@ use datadog_trace_agent::{
 
 use datadog_metrics_collector::azure_cpu::CpuMetricsCollector;
 
-use libdd_common::azure_app_services;
 use libdd_trace_utils::{config_utils::read_cloud_env, trace_utils::EnvironmentType};
 
 use metadata::run_metadata_reporter;
@@ -35,7 +34,7 @@ use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use datadog_logs_agent::{
     AggregatorHandle as LogAggregatorHandle, AggregatorService as LogAggregatorService,
     Destination as LogDestination, LogFlusher, LogFlusherConfig, LogServer, LogServerConfig,
-    otlp_receiver::{BaseFields, OtlpLogsServer},
+    otlp::{BaseFields, OtlpLogsServer},
 };
 use dogstatsd::{
     aggregator::{AggregatorHandle, AggregatorService},
@@ -50,6 +49,8 @@ use dogstatsd::{
 use datadog_metrics_collector::azure_instance::InstanceMetricsCollector;
 use dogstatsd::metric::{EMPTY_TAGS, SortedTags};
 use tokio_util::sync::CancellationToken;
+
+mod azure_logs;
 
 const CPU_METRICS_COLLECTION_INTERVAL_SECS: u64 = 1;
 const DOGSTATSD_FLUSH_INTERVAL: u64 = 10;
@@ -323,7 +324,7 @@ pub async fn main() {
                 &env_type,
                 env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
                 dd_logs_port,
-                azure_log_base_fields_from_env,
+                azure_logs::azure_log_base_fields_from_env,
             );
             match receiver.and_then(|receiver| start_log_agent(dd_api_key, https_proxy, receiver)) {
                 Some((flusher, handle)) => {
@@ -700,75 +701,64 @@ fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
     }
 }
 
-/// The log source for application logs depending on the app runtime
-fn app_source(worker_runtime: &str) -> Option<&'static str> {
-    match worker_runtime {
-        "python" => Some("python"),
-        "node" => Some("nodejs"),
-        "java" => Some("java"),
-        "dotnet-isolated" => Some("csharp"),
-        _ => None,
-    }
-}
+#[cfg(test)]
+mod otlp_port_tests {
+    use super::{BaseFields, EnvironmentType, LogsListener, decide_logs_listener, local_otlp_port};
 
-/// Builds the fields every Azure Functions log entry gets
-fn azure_log_base_fields(
-    aas_tags: &[(&str, &str)],
-    env: impl Fn(&str) -> Option<String>,
-) -> BaseFields {
-    let non_empty = |name: &str| env(name).filter(|v| !v.is_empty());
-    let service = non_empty("DD_SERVICE").or_else(|| non_empty("WEBSITE_SITE_NAME"));
+    #[test]
+    fn test_local_otlp_port() {
+        let cases: &[(&str, Option<u16>)] = &[
+            ("http://127.0.0.1:4317", Some(4317)),
+            ("http://localhost:4318", Some(4318)),
+            // No port: the host's exporter would use the scheme default, which we cannot serve
+            ("http://127.0.0.1", None),
+            ("http://127.0.0.1:80", None),
+            // Port 0 would bind a random port that nobody knows
+            ("http://127.0.0.1:0", None),
+            ("not a url", None),
+            ("http://collector:4317", None),
+            // The server does not serve TLS
+            ("https://127.0.0.1:4317", None),
+        ];
 
-    let mut tags: Vec<String> = aas_tags
-        .iter()
-        .filter(|(_, value)| !value.is_empty() && *value != azure_app_services::UNKNOWN_VALUE)
-        .map(|(key, value)| format!("{key}:{value}"))
-        .collect();
-    for (tag, value) in [
-        ("env", non_empty("DD_ENV")),
-        ("version", non_empty("DD_VERSION")),
-        ("service", service.clone()),
-        ("region", non_empty(azure_app_services::REGION_NAME)),
-        ("plan_tier", non_empty(azure_app_services::WEBSITE_SKU)),
-        (
-            "_dd.serverless_compat_version",
-            non_empty("DD_SERVERLESS_COMPAT_VERSION"),
-        ),
-    ] {
-        if let Some(value) = value {
-            tags.push(format!("{tag}:{value}"));
-        }
-    }
-    if let Some(dd_tags) = non_empty("DD_TAGS") {
-        let dd_tags = config::Tags::from_env_string(&dd_tags);
-        let mut extra: Vec<_> = dd_tags.tags().iter().collect();
-        extra.sort();
-        for (key, value) in extra {
-            if !tags.iter().any(|t| t.split(':').next() == Some(key)) {
-                tags.push(format!("{key}:{value}"))
-            }
+        for (endpoint, expected) in cases {
+            assert_eq!(
+                local_otlp_port(endpoint).ok(),
+                *expected,
+                "case OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?}"
+            );
         }
     }
 
-    BaseFields {
-        service,
-        hostname: Some(String::new()),
-        source: Some("azurefunction".to_string()),
-        app_source: non_empty("FUNCTIONS_WORKER_RUNTIME")
-            .as_deref()
-            .and_then(app_source)
-            .map(String::from),
-        tags: (!tags.is_empty()).then(|| tags.join(",")),
+    #[test]
+    fn test_logs_listener() {
+        use EnvironmentType::{AzureFunction, AzureSpringApp, CloudFunction};
+        // (environment, OTEL_EXPORTER_OTLP_ENDPOINT, expected listener and port)
+        let cases = [
+            (
+                AzureFunction,
+                Some("http://127.0.0.1:4317"),
+                Some(("otlp", 4317)),
+            ),
+            (AzureFunction, None, None),
+            (AzureFunction, Some("http://collector:4317"), None),
+            (
+                AzureSpringApp,
+                Some("http://127.0.0.1:4317"),
+                Some(("http", 10517)),
+            ),
+            (CloudFunction, None, Some(("http", 10517))),
+        ];
+        for (env_type, endpoint, expected) in cases {
+            let actual = decide_logs_listener(&env_type, endpoint, 10517, BaseFields::default).map(
+                |listener| match listener {
+                    LogsListener::Http { port } => ("http", port),
+                    LogsListener::Otlp { port, .. } => ("otlp", port),
+                },
+            );
+            assert_eq!(actual, expected, "{env_type:?}, endpoint {endpoint:?}");
+        }
     }
-}
-
-fn azure_log_base_fields_from_env() -> BaseFields {
-    let aas_tags: Vec<(&str, &str)> = azure_app_services::AAS_METADATA_FUNCTION
-        .as_ref()
-        .map(|metadata| metadata.get_function_tags().collect())
-        .unwrap_or_default();
-
-    azure_log_base_fields(&aas_tags, |name| env::var(name).ok())
 }
 
 #[cfg(test)]
@@ -991,188 +981,6 @@ mod dogstatsd_port_tests {
                 decide_dogstatsd_port(*has_pipe, *configured_port),
                 *expected,
                 "case (has_pipe={has_pipe}, DD_DOGSTATSD_PORT={configured_port:?})"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod otlp_port_tests {
-    use super::{BaseFields, EnvironmentType, LogsListener, decide_logs_listener, local_otlp_port};
-
-    #[test]
-    fn test_local_otlp_port() {
-        let cases: &[(&str, Option<u16>)] = &[
-            ("http://127.0.0.1:4317", Some(4317)),
-            ("http://localhost:4318", Some(4318)),
-            // No port: the host's exporter would use the scheme default, which we cannot serve
-            ("http://127.0.0.1", None),
-            ("http://127.0.0.1:80", None),
-            // Port 0 would bind a random port that nobody knows
-            ("http://127.0.0.1:0", None),
-            ("not a url", None),
-            ("http://collector:4317", None),
-            // The server does not serve TLS
-            ("https://127.0.0.1:4317", None),
-        ];
-
-        for (endpoint, expected) in cases {
-            assert_eq!(
-                local_otlp_port(endpoint).ok(),
-                *expected,
-                "case OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_logs_listener() {
-        use EnvironmentType::{AzureFunction, AzureSpringApp, CloudFunction};
-        // (environment, OTEL_EXPORTER_OTLP_ENDPOINT, expected listener and port)
-        let cases = [
-            (
-                AzureFunction,
-                Some("http://127.0.0.1:4317"),
-                Some(("otlp", 4317)),
-            ),
-            (AzureFunction, None, None),
-            (AzureFunction, Some("http://collector:4317"), None),
-            (
-                AzureSpringApp,
-                Some("http://127.0.0.1:4317"),
-                Some(("http", 10517)),
-            ),
-            (CloudFunction, None, Some(("http", 10517))),
-        ];
-        for (env_type, endpoint, expected) in cases {
-            let actual = decide_logs_listener(&env_type, endpoint, 10517, BaseFields::default).map(
-                |listener| match listener {
-                    LogsListener::Http { port } => ("http", port),
-                    LogsListener::Otlp { port, .. } => ("otlp", port),
-                },
-            );
-            assert_eq!(actual, expected, "{env_type:?}, endpoint {endpoint:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod azure_log_base_fields_tests {
-    use super::{app_source, azure_log_base_fields};
-
-    struct Case {
-        name: &'static str,
-        aas_tags: &'static [(&'static str, &'static str)],
-        env: &'static [(&'static str, &'static str)],
-        service: Option<&'static str>,
-        app_source: Option<&'static str>,
-        tags: Option<&'static str>,
-    }
-
-    #[test]
-    fn test_app_source() {
-        let cases = [
-            ("python", Some("python")),
-            ("node", Some("nodejs")),
-            ("java", Some("java")),
-            ("dotnet-isolated", Some("csharp")),
-            ("powershell", None),
-            ("", None),
-        ];
-        for (runtime, expected) in cases {
-            assert_eq!(app_source(runtime), expected, "runtime {runtime:?}");
-        }
-    }
-
-    #[test]
-    fn test_azure_log_base_fields() {
-        let cases = [
-            Case {
-                name: "everything set; unknown and empty aas values are dropped",
-                aas_tags: &[
-                    ("aas.resource.id", "/subscriptions/s/resourcegroups/rg"),
-                    ("aas.site.name", "app"),
-                    ("aas.site.type", "unknown"),
-                    ("aas.site.kind", ""),
-                ],
-                env: &[
-                    ("DD_SERVICE", "svc"),
-                    ("WEBSITE_SITE_NAME", "site"),
-                    ("DD_ENV", "prod"),
-                    ("DD_VERSION", "1.2"),
-                    ("DD_SERVERLESS_COMPAT_VERSION", "0.9"),
-                    ("FUNCTIONS_WORKER_RUNTIME", "node"),
-                    ("REGION_NAME", "eastus"),
-                    ("WEBSITE_SKU", "ElasticPremium"),
-                ],
-                service: Some("svc"),
-                app_source: Some("nodejs"),
-                tags: Some(
-                    "aas.resource.id:/subscriptions/s/resourcegroups/rg,aas.site.name:app,\
-                     env:prod,version:1.2,service:svc,region:eastus,plan_tier:ElasticPremium,\
-                     _dd.serverless_compat_version:0.9",
-                ),
-            },
-            Case {
-                name: "service falls back to the site name; empty values are ignored",
-                aas_tags: &[],
-                env: &[
-                    ("WEBSITE_SITE_NAME", "site"),
-                    ("DD_ENV", ""),
-                    ("REGION_NAME", ""),
-                ],
-                service: Some("site"),
-                app_source: None,
-                tags: Some("service:site"),
-            },
-            Case {
-                name: "DD_TAGS adds tags, keys already set win, invalid entries are dropped",
-                aas_tags: &[("aas.site.name", "app")],
-                env: &[
-                    ("DD_ENV", "prod"),
-                    (
-                        "DD_TAGS",
-                        "team:x env:dev aas.site.name:other, alpha:y, bad:a:b nocolon",
-                    ),
-                ],
-                service: None,
-                app_source: None,
-                tags: Some("aas.site.name:app,env:prod,alpha:y,team:x"),
-            },
-            Case {
-                name: "nothing set",
-                aas_tags: &[],
-                env: &[],
-                service: None,
-                app_source: None,
-                tags: None,
-            },
-        ];
-        for case in cases {
-            let base = azure_log_base_fields(case.aas_tags, |key| {
-                case.env
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| v.to_string())
-            });
-            assert_eq!(
-                base.service.as_deref(),
-                case.service,
-                "{}: service",
-                case.name
-            );
-            assert_eq!(
-                base.app_source.as_deref(),
-                case.app_source,
-                "{}: app_source",
-                case.name
-            );
-            assert_eq!(base.tags.as_deref(), case.tags, "{}: tags", case.name);
-            assert_eq!(
-                base.source.as_deref(),
-                Some("azurefunction"),
-                "{}: source",
-                case.name
             );
         }
     }
