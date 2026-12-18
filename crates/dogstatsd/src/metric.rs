@@ -11,9 +11,10 @@ use ustr::Ustr;
 
 pub const EMPTY_TAGS: SortedTags = SortedTags { values: Vec::new() };
 
-/// Longest normalized tag key, in bytes, that can be dropped. Datadog truncates tags
-/// to 200 characters.
-const MAX_DROP_KEY_BYTES: usize = 200;
+/// Longest normalized tag key, in characters, that can be dropped. Datadog truncates
+/// tags to 200 characters.
+const MAX_DROP_KEY_CHARS: usize = 200;
+const MAX_DROP_KEY_BYTES: usize = MAX_DROP_KEY_CHARS * 4;
 
 /// Tag keys to drop from a metric's own tags. Keys are compared after
 /// [`normalize_tag_key`], so `Website_ID` and `website!id` match `website_id`.
@@ -29,7 +30,7 @@ impl DropTagKeys {
         let mut keys: Vec<String> = keys
             .iter()
             .map(|k| normalize_tag_key(k.as_ref()).collect::<String>())
-            .filter(|k| !k.is_empty() && k.len() <= MAX_DROP_KEY_BYTES)
+            .filter(|k| !k.is_empty() && k.chars().count() <= MAX_DROP_KEY_CHARS)
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -62,15 +63,16 @@ impl DropTagKeys {
     }
 }
 
-/// Normalizes a tag key close to how Datadog normalizes a tag (the Agent's
-/// `NormalizeTag`): lowercase, skip leading characters until the first letter, turn
-/// characters other than letters, digits, `_`, `-`, `.`, `/` and `:` into `_`, collapse
-/// runs of `_` and drop trailing `_`. Unicode letters and digits are kept. `-`, `.` and
-/// `/` stay significant, so `website.id` and `website_id` are different keys.
+/// Normalizes a tag key close to how Datadog normalizes the key of a `key:value` tag
+/// (the Agent's `NormalizeTag`): lowercase, skip leading characters until the first
+/// letter, turn characters other than letters, digits, `_`, `-`, `.` and `/` into `_` and
+/// collapse runs of `_`. A trailing `_` is kept, as it is before the `:`. Stops at the
+/// first `:`. Unicode letters and digits are kept. `-`, `.` and `/` stay significant,
+/// so `website.id` and `website_id` are different keys.
 /// Lowercasing uses Rust's `char::to_lowercase`, which may differ from Go for rare
 /// characters.
 pub fn normalize_tag_key(key: &str) -> impl Iterator<Item = char> + '_ {
-    normalize(key.chars())
+    normalize(key.chars().chain(std::iter::once(':'))).take_while(|&c| c != ':')
 }
 
 fn normalize(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
@@ -581,8 +583,8 @@ mod tests {
     use ustr::Ustr;
 
     use crate::metric::{
-        DropTagKeys, MetricValue, SortedTags, id, normalize_tag_key, parse, sample_weight,
-        timestamp_to_bucket,
+        DropTagKeys, MAX_DROP_KEY_CHARS, MetricValue, SortedTags, id, normalize_tag_key, parse,
+        sample_weight, timestamp_to_bucket,
     };
 
     use super::ParseError;
@@ -1337,7 +1339,8 @@ mod tests {
             ("website!id", "website_id"),
             (" website_id", "website_id"),
             ("website__id", "website_id"),
-            ("website_id_", "website_id"),
+            ("website_id_", "website_id_"),
+            ("website_id__", "website_id_"),
             ("_dd.runtime_family", "dd.runtime_family"),
             ("website.id", "website.id"),
             ("website-id", "website-id"),
@@ -1378,6 +1381,18 @@ mod tests {
         for (tag, dropped) in cases {
             let mut tags = SortedTags::parse(tag).unwrap();
             assert_eq!(tags.remove_keys(&keys), dropped, "tag {tag:?}");
+        }
+
+        let long_unicode_key = "é".repeat(MAX_DROP_KEY_CHARS);
+        let other_keys = DropTagKeys::new(&["site_", long_unicode_key.as_str()]);
+        let cases = [
+            ("site_:x".to_string(), true),
+            ("site:x".to_string(), false),
+            (format!("{long_unicode_key}:x"), true),
+        ];
+        for (tag, dropped) in cases {
+            let mut tags = SortedTags::parse(&tag).unwrap();
+            assert_eq!(tags.remove_keys(&other_keys), dropped, "tag {tag:?}");
         }
     }
 

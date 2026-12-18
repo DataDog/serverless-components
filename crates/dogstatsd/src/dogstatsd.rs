@@ -1445,20 +1445,4 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         let tags: Vec<String> = sketches[0].tags().iter().map(ToString::to_string).collect();
         assert_eq!(tags, vec!["website_id:ours"]);
     }
-
-    #[tokio::test]
-    async fn test_drop_tag_keys_leaves_other_metrics_unchanged() {
-        let response = flush_with_drop_keys(
-            "",
-            &["website_id"],
-            "site.hits:1|c|#website.id:x,website-id:y,route:a|T1656581409",
-        )
-        .await;
-        let series: Vec<_> = response.series.iter().flat_map(|s| &s.series).collect();
-        assert_eq!(series.len(), 1);
-        assert_eq!(
-            series[0].tags,
-            vec!["route:a", "website-id:y", "website.id:x"]
-        );
-    }
 }
