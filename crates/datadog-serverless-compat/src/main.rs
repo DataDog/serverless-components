@@ -719,6 +719,8 @@ fn azure_log_base_fields(
         ("env", non_empty("DD_ENV")),
         ("version", non_empty("DD_VERSION")),
         ("service", service.clone()),
+        ("region", non_empty(azure_app_services::REGION_NAME)),
+        ("plan_tier", non_empty(azure_app_services::WEBSITE_SKU)),
         (
             "_dd.serverless_compat_version",
             non_empty("DD_SERVERLESS_COMPAT_VERSION"),
@@ -1051,18 +1053,25 @@ mod azure_log_base_fields_tests {
                     ("DD_VERSION", "1.2"),
                     ("DD_SERVERLESS_COMPAT_VERSION", "0.9"),
                     ("FUNCTIONS_WORKER_RUNTIME", "node"),
+                    ("REGION_NAME", "eastus"),
+                    ("WEBSITE_SKU", "ElasticPremium"),
                 ],
                 service: Some("svc"),
                 app_source: Some("nodejs"),
                 tags: Some(
                     "aas.resource.id:/subscriptions/s/resourcegroups/rg,aas.site.name:app,\
-                     env:prod,version:1.2,service:svc,_dd.serverless_compat_version:0.9",
+                     env:prod,version:1.2,service:svc,region:eastus,plan_tier:ElasticPremium,\
+                     _dd.serverless_compat_version:0.9",
                 ),
             },
             Case {
                 name: "service falls back to the site name; empty values are ignored",
                 aas_tags: &[],
-                env: &[("WEBSITE_SITE_NAME", "site"), ("DD_ENV", "")],
+                env: &[
+                    ("WEBSITE_SITE_NAME", "site"),
+                    ("DD_ENV", ""),
+                    ("REGION_NAME", ""),
+                ],
                 service: Some("site"),
                 app_source: None,
                 tags: Some("service:site"),
