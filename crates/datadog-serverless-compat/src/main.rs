@@ -739,6 +739,16 @@ fn azure_log_base_fields(
             tags.push(format!("{tag}:{value}"));
         }
     }
+    if let Some(dd_tags) = non_empty("DD_TAGS") {
+        let dd_tags = config::Tags::from_env_string(&dd_tags);
+        let mut extra: Vec<_> = dd_tags.tags().iter().collect();
+        extra.sort();
+        for (key, value) in extra {
+            if !tags.iter().any(|t| t.split(':').next() == Some(key)) {
+                tags.push(format!("{key}:{value}"))
+            }
+        }
+    }
 
     BaseFields {
         service,
@@ -1114,6 +1124,20 @@ mod azure_log_base_fields_tests {
                 service: Some("site"),
                 app_source: None,
                 tags: Some("service:site"),
+            },
+            Case {
+                name: "DD_TAGS adds tags, keys already set win, invalid entries are dropped",
+                aas_tags: &[("aas.site.name", "app")],
+                env: &[
+                    ("DD_ENV", "prod"),
+                    (
+                        "DD_TAGS",
+                        "team:x env:dev aas.site.name:other, alpha:y, bad:a:b nocolon",
+                    ),
+                ],
+                service: None,
+                app_source: None,
+                tags: Some("aas.site.name:app,env:prod,alpha:y,team:x"),
             },
             Case {
                 name: "nothing set",
