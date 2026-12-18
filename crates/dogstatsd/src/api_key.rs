@@ -1,11 +1,8 @@
 use std::fmt::Debug;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{future::Future, pin::Pin};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, warn};
 
 pub type ApiKeyResolverFn =
@@ -43,8 +40,9 @@ pub enum ApiKeyFactory {
         // Reload checks only happen on reads of the api key.
         reload_interval: Option<Duration>,
         api_key_state: Arc<RwLock<ApiKeyState>>,
-        // Whether the api key is currently being loaded. A lock to avoid concurrent loads.
-        loading_api_key: AtomicBool,
+        // Held while a caller loads the api key, so only one loads at a time. A cancelled load
+        // releases it, so the next caller takes over.
+        load_lock: Mutex<()>,
     },
 }
 
@@ -89,7 +87,7 @@ impl ApiKeyFactory {
             resolver_fn,
             reload_interval,
             api_key_state: Arc::new(RwLock::new(ApiKeyState::default())),
-            loading_api_key: AtomicBool::new(false),
+            load_lock: Mutex::new(()),
         }
     }
 
@@ -99,65 +97,53 @@ impl ApiKeyFactory {
             Self::Dynamic {
                 resolver_fn,
                 api_key_state,
-                loading_api_key,
+                load_lock,
                 ..
             } => {
                 if self.should_load_api_key().await {
-                    // Try to acquire the loading lock.
-                    if loading_api_key
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        // Acquired the loading lock.
-                        // Double-check: verify load is still needed after acquiring lock
-                        // This prevents duplicate loads from multiple threads
-                        if self.should_load_api_key().await {
-                            let result = (resolver_fn)().await;
-                            let mut state = api_key_state.write().await;
-                            match result {
-                                // The reload worked: use the new key.
-                                Ok(api_key) => state.api_key = Some(api_key),
-                                // The failure may pass (timeout, throttling): keep sending with
-                                // the key we already have.
-                                Err(ApiKeyResolveError::Transient(reason)) => {
-                                    if state.api_key.is_some() {
-                                        warn!(
-                                            "API key reload failed, keeping the previous key: {reason}"
-                                        );
-                                    } else {
-                                        warn!("API key load failed: {reason}");
-                                    }
-                                }
-                                // The failure will not pass on its own (secret deleted, access
-                                // removed): stop using the old key.
-                                Err(ApiKeyResolveError::Permanent(reason)) => {
-                                    if state.api_key.is_some() {
-                                        warn!(
-                                            "API key reload failed permanently, dropping the previous key: {reason}"
-                                        );
-                                    } else {
-                                        warn!("API key load failed permanently: {reason}");
-                                    }
-                                    state.api_key = None;
+                    // Before the first attempt there is no key to return, so wait for the load in
+                    // progress. After it, return the current key while another caller reloads.
+                    let first_load = api_key_state.read().await.last_load_time.is_none();
+                    let guard = if first_load {
+                        Some(load_lock.lock().await)
+                    } else {
+                        load_lock.try_lock().ok()
+                    };
+                    // Check again: the caller that held the lock may have just loaded the key.
+                    if guard.is_some() && self.should_load_api_key().await {
+                        let result = (resolver_fn)().await;
+                        let mut state = api_key_state.write().await;
+                        match result {
+                            // The reload worked: use the new key.
+                            Ok(api_key) => state.api_key = Some(api_key),
+                            // The failure may pass (timeout, throttling): keep sending with
+                            // the key we already have.
+                            Err(ApiKeyResolveError::Transient(reason)) => {
+                                if state.api_key.is_some() {
+                                    warn!(
+                                        "API key reload failed, keeping the previous key: {reason}"
+                                    );
+                                } else {
+                                    warn!("API key load failed: {reason}");
                                 }
                             }
-                            // Record the attempt even when it failed. Threads waiting for the
-                            // first load stop waiting once this is set, and the next attempt
-                            // happens after the reload interval.
-                            state.last_load_time = Some(Instant::now());
+                            // The failure will not pass on its own (secret deleted, access
+                            // removed): stop using the old key.
+                            Err(ApiKeyResolveError::Permanent(reason)) => {
+                                if state.api_key.is_some() {
+                                    warn!(
+                                        "API key reload failed permanently, dropping the previous key: {reason}"
+                                    );
+                                } else {
+                                    warn!("API key load failed permanently: {reason}");
+                                }
+                                state.api_key = None;
+                            }
                         }
-
-                        loading_api_key.store(false, Ordering::Release);
-                    } else {
-                        // Failed to acquire the loading lock, which means another thread is doing the load.
-                        // If there is an old api key, break out and return it.
-                        // (We assume the old api key will still be valid for a while.)
-                        // If there is no old api key, wait for another thread to complete the initial load.
-                        // We check last_load_time instead of api_key because if we check api_key and
-                        // the resolver function returns None, this thread would wait forever.
-                        while api_key_state.read().await.last_load_time.is_none() {
-                            tokio::task::yield_now().await;
-                        }
+                        // Record the attempt even when it failed, so the callers waiting for the
+                        // lock do not load again, and the next attempt happens after the reload
+                        // interval.
+                        state.last_load_time = Some(Instant::now());
                     }
                 }
 
@@ -203,6 +189,7 @@ impl Debug for ApiKeyFactory {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn test_new() {
@@ -260,7 +247,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_resolver_keeps_last_key_when_reload_fails() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         // The first call returns a key, every later call fails.
         let factory = ApiKeyFactory::new_from_resolver(
@@ -278,6 +265,72 @@ pub mod tests {
             calls.load(Ordering::SeqCst),
             2,
             "the reload should have run"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_callers_wait_for_the_first_load() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (calls_clone, release_clone) = (calls.clone(), release.clone());
+        let factory = Arc::new(ApiKeyFactory::new_from_resolver(
+            Arc::new(move || {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                let release = release_clone.clone();
+                Box::pin(async move {
+                    release.notified().await;
+                    Some("key-1".to_string())
+                })
+            }),
+            None,
+        ));
+
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let factory = factory.clone();
+                tokio::spawn(async move { factory.get_api_key().await })
+            })
+            .collect();
+        // Both callers are inside get_api_key before the load finishes.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        release.notify_one();
+
+        for caller in callers {
+            assert_eq!(caller.await.unwrap(), Some("key-1".to_string()));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only one caller should load"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_first_load_lets_the_next_call_load() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        // The first load never finishes, the second returns a key.
+        let factory = ApiKeyFactory::new_from_resolver(
+            Arc::new(move || {
+                let first = calls_clone.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        std::future::pending::<()>().await;
+                    }
+                    Some("key-1".to_string())
+                })
+            }),
+            None,
+        );
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(10), factory.get_api_key()).await;
+        assert!(cancelled.is_err(), "the first load should not finish");
+        let next = tokio::time::timeout(Duration::from_secs(1), factory.get_api_key()).await;
+        assert_eq!(
+            next,
+            Ok(Some("key-1".to_string())),
+            "the next call should load the key, not wait for the cancelled load"
         );
     }
 
