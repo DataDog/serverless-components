@@ -43,6 +43,7 @@ fn azure_log_base_fields(
             "_dd.serverless_compat_version",
             non_empty("DD_SERVERLESS_COMPAT_VERSION"),
         ),
+        ("_dd.origin", Some("azurefunction".to_string())),
     ] {
         if let Some(value) = value {
             tags.push(format!("{tag}:{value}"));
@@ -134,7 +135,7 @@ mod azure_log_base_fields_tests {
                 tags: Some(
                     "aas.resource.id:/subscriptions/s/resourcegroups/rg,aas.site.name:app,\
                      env:prod,version:1.2,service:svc,region:eastus,plan_tier:ElasticPremium,\
-                     _dd.serverless_compat_version:0.9",
+                     _dd.serverless_compat_version:0.9,_dd.origin:azurefunction",
                 ),
             },
             Case {
@@ -147,7 +148,7 @@ mod azure_log_base_fields_tests {
                 ],
                 service: Some("site"),
                 app_source: None,
-                tags: Some("service:site"),
+                tags: Some("service:site,_dd.origin:azurefunction"),
             },
             Case {
                 name: "DD_TAGS adds tags, keys already set win, invalid entries are dropped",
@@ -156,20 +157,20 @@ mod azure_log_base_fields_tests {
                     ("DD_ENV", "prod"),
                     (
                         "DD_TAGS",
-                        "team:x env:dev aas.site.name:other, alpha:y, bad:a:b nocolon",
+                        "team:x env:dev aas.site.name:other _dd.origin:other, alpha:y, bad:a:b nocolon",
                     ),
                 ],
                 service: None,
                 app_source: None,
-                tags: Some("aas.site.name:app,env:prod,alpha:y,team:x"),
+                tags: Some("aas.site.name:app,env:prod,_dd.origin:azurefunction,alpha:y,team:x"),
             },
             Case {
-                name: "nothing set",
+                name: "nothing set, so only the origin tag",
                 aas_tags: &[],
                 env: &[],
                 service: None,
                 app_source: None,
-                tags: None,
+                tags: Some("_dd.origin:azurefunction"),
             },
         ];
         for case in cases {
