@@ -661,7 +661,9 @@ fn decide_metrics_components(
 }
 
 /// Whether to start the log agent. A set DD_LOGS_ENABLED wins. When it is unset, the log agent starts by default
-/// on Azure Functions in OpenTelemetry mode with an OTLP endpoint that the OTLP logs server can serve.
+/// on Azure Functions with an OTLP endpoint that the OTLP logs server can serve. The mode can also be set
+/// in host.json, which the agent does not read, so only a mode set to something other than OpenTelemetry
+/// turns the default off.
 fn decide_logs_enabled(
     env_type: &EnvironmentType,
     dd_logs_enabled: Option<&str>,
@@ -671,8 +673,9 @@ fn decide_logs_enabled(
     if let Some(value) = dd_logs_enabled {
         return value.eq_ignore_ascii_case("true");
     }
+    let other_mode = telemetry_mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("OpenTelemetry"));
     *env_type == EnvironmentType::AzureFunction
-        && telemetry_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("OpenTelemetry"))
+        && !other_mode
         && otlp_endpoint.is_some_and(|endpoint| local_otlp_port(endpoint).is_ok())
 }
 
@@ -827,12 +830,12 @@ mod logs_enabled_tests {
                 false,
             ),
             case(
-                "unset, no mode",
+                "unset, no mode setting (it may be in host.json)",
                 AzureFunction,
                 None,
                 None,
                 Some("http://127.0.0.1:4317"),
-                false,
+                true,
             ),
             case(
                 "unset, no endpoint",
