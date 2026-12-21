@@ -5,11 +5,62 @@ use crate::errors::ParseError;
 use crate::{constants, datadog};
 use ddsketch::DDSketch;
 use fnv::FnvHasher;
+use libdd_trace_normalization::normalize_utils::normalize_tag;
 use protobuf::Chars;
 use std::hash::{Hash, Hasher};
 use ustr::Ustr;
 
 pub const EMPTY_TAGS: SortedTags = SortedTags { values: Vec::new() };
+
+/// Tag keys to drop from a metric's own tags. Tags are compared after Datadog's tag
+/// normalization ([`normalize_tag_key`]), so `Website_ID` and `website!id` match
+/// `website_id`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DropTagKeys {
+    /// Normalized, sorted and deduplicated.
+    keys: Vec<String>,
+}
+
+impl DropTagKeys {
+    pub(crate) fn new<S: AsRef<str>>(keys: &[S]) -> Self {
+        let mut keys: Vec<String> = keys
+            .iter()
+            .map(|k| normalize_tag_key(k.as_ref()))
+            .filter(|k| !k.is_empty())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Self { keys }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Whether the tag `key[:value]` has one of the drop keys once the whole tag is
+    /// normalized, as the intake does: its key is the part before the first `:` of the
+    /// normalized tag. `buf` is scratch space, reused across calls.
+    fn matches(&self, buf: &mut String, key: &str, value: &str) -> bool {
+        buf.clear();
+        buf.push_str(key);
+        if !value.is_empty() {
+            buf.push(':');
+            buf.push_str(value);
+        }
+        normalize_tag(buf);
+        let key = buf.split(':').next().unwrap_or_default();
+        !key.is_empty() && self.keys.binary_search_by(|k| k.as_str().cmp(key)).is_ok()
+    }
+}
+
+/// Normalizes `key` as the key of a `key:value` tag, using the Agent's tag
+/// normalization (`NormalizeTag`, ported in `libdd-trace-normalization`). Returns the
+/// part before the first `:`. A trailing `_` is kept, as it is before the `:`.
+pub fn normalize_tag_key(key: &str) -> String {
+    let mut tag = format!("{key}:");
+    normalize_tag(&mut tag);
+    tag.split(':').next().unwrap_or_default().to_owned()
+}
 
 // https://docs.datadoghq.com/developers/dogstatsd/datagram_shell?tab=metrics#dogstatsd-protocol-v13
 
@@ -66,6 +117,15 @@ impl SortedTags {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Removes tags whose key matches `keys`, whatever the value. Returns whether any
+    /// tag was removed.
+    pub(crate) fn remove_keys(&mut self, keys: &DropTagKeys) -> bool {
+        let len = self.values.len();
+        let mut buf = String::new();
+        self.values.retain(|(k, v)| !keys.matches(&mut buf, k, v));
+        self.values.len() != len
     }
 
     pub fn parse(tags_section: &str) -> Result<SortedTags, ParseError> {
@@ -459,7 +519,10 @@ mod tests {
     use proptest::{collection, option, strategy::Strategy, string::string_regex};
     use ustr::Ustr;
 
-    use crate::metric::{MetricValue, SortedTags, id, parse, sample_weight, timestamp_to_bucket};
+    use crate::metric::{
+        DropTagKeys, MetricValue, SortedTags, id, normalize_tag_key, parse, sample_weight,
+        timestamp_to_bucket,
+    };
 
     use super::ParseError;
 
@@ -1203,5 +1266,69 @@ mod tests {
             }
             _ => panic!("Expected distribution metric"),
         }
+    }
+
+    #[test]
+    fn normalize_tag_key_cases() {
+        let cases = [
+            ("Website_ID", "website_id"),
+            ("website_id_", "website_id_"),
+            ("website_id:x", "website_id"),
+            ("123", ""),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(normalize_tag_key(key), expected, "key {key:?}");
+        }
+    }
+
+    #[test]
+    fn drop_tag_keys_matching() {
+        let keys = DropTagKeys::new(&["website_id", "site_"]);
+        let cases = [
+            ("website_id:x", true),
+            ("Website_ID:x", true),
+            ("website!id:x", true),
+            (" website_id:x", true),
+            ("website_\u{130}d:x", true),
+            ("website_id", true),
+            ("website_id:", true),
+            ("website_id:a:b:c", true),
+            ("site_:x", true),
+            ("site:x", false),
+            ("1:website_id:theirs", false),
+            (":website_id:theirs", false),
+            ("website_id_:x", false),
+            ("website.id:x", false),
+            ("website-id:x", false),
+            ("website_ids:x", false),
+            ("route:website_id", false),
+            ("123", false),
+        ];
+        for (tag, dropped) in cases {
+            let mut tags = SortedTags::parse(tag).unwrap();
+            assert_eq!(tags.remove_keys(&keys), dropped, "tag {tag:?}");
+        }
+    }
+
+    #[test]
+    fn remove_keys_drops_bare_and_empty_values_and_keeps_others() {
+        let keys = DropTagKeys::new(&["Website_ID"]);
+        for tags in [
+            "website_id,route:a",
+            "website_id:,route:a",
+            "website_id:x,route:a",
+        ] {
+            let mut tags = SortedTags::parse(tags).unwrap();
+            assert!(tags.remove_keys(&keys));
+            assert_eq!(tags.to_strings(), vec!["route:a"]);
+        }
+        let mut tags = SortedTags::parse("route:a,team:b").unwrap();
+        assert!(!tags.remove_keys(&keys));
+        assert_eq!(tags.to_strings(), vec!["route:a", "team:b"]);
+    }
+
+    #[test]
+    fn drop_tag_keys_ignores_empty_keys() {
+        assert!(DropTagKeys::new(&["", " ", "123"]).is_empty());
     }
 }

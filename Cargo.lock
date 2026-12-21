@@ -769,6 +769,7 @@ dependencies = [
  "fnv",
  "hashbrown 0.15.5",
  "http",
+ "libdd-trace-normalization",
  "mockito",
  "proptest",
  "protobuf",

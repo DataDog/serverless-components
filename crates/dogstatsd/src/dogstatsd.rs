@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::aggregator::AggregatorHandle;
 use crate::errors::ParseError;
-use crate::metric::{Metric, id, parse};
+use crate::metric::{DropTagKeys, Metric, id, parse};
 use socket2::{Domain, Protocol, Socket, Type};
 use tracing::{debug, error, trace, warn};
 
@@ -40,6 +40,11 @@ pub struct DogStatsDConfig {
     pub port: u16,
     /// Optional namespace to prepend to all metric names (e.g., "myapp")
     pub metric_namespace: Option<String>,
+    /// Tag keys to drop from incoming metrics before aggregation. Keys match after the
+    /// whole tag is normalized as the Agent does ([`crate::metric::normalize_tag_key`]).
+    /// The aggregator's own tags for the same key, if any, are still attached at flush.
+    /// Metrics inserted directly into the aggregator are not affected.
+    pub drop_tag_keys: Vec<String>,
     /// Optional Windows named pipe name. (e.g., "\\\\.\\pipe\\my_pipe").
     #[cfg(all(windows, feature = "windows-pipes"))]
     pub windows_pipe_name: Option<String>,
@@ -185,7 +190,7 @@ pub struct DogStatsD {
     cancel_token: tokio_util::sync::CancellationToken,
     aggregator_handle: AggregatorHandle,
     transport: Transport,
-    metric_namespace: Option<String>,
+    rewrite: MetricRewrite,
     buf_size: usize,
     queue_size: usize,
 }
@@ -299,7 +304,10 @@ impl DogStatsD {
             cancel_token,
             aggregator_handle,
             transport,
-            metric_namespace: config.metric_namespace.clone(),
+            rewrite: MetricRewrite {
+                namespace: config.metric_namespace.clone(),
+                drop_tag_keys: DropTagKeys::new(&config.drop_tag_keys),
+            },
             buf_size,
             queue_size,
         }
@@ -325,7 +333,7 @@ impl DogStatsD {
             cancel_token,
             aggregator_handle,
             transport,
-            metric_namespace,
+            rewrite,
             buf_size,
             queue_size,
         } = self;
@@ -356,7 +364,7 @@ impl DogStatsD {
                     &mut rx,
                     &cancel_token,
                     &aggregator_handle,
-                    metric_namespace.as_deref(),
+                    &rewrite,
                     pool_tx,
                 )
                 .await;
@@ -377,7 +385,7 @@ impl DogStatsD {
                     },
                     &cancel_token,
                     &aggregator_handle,
-                    metric_namespace.as_deref(),
+                    &rewrite,
                     buf_size,
                     queue_size,
                 )
@@ -402,12 +410,7 @@ impl DogStatsD {
             .read_into(&mut buf)
             .await
             .expect("didn't receive data");
-        process_packet(
-            &buf[..len],
-            &src,
-            &self.aggregator_handle,
-            self.metric_namespace.as_deref(),
-        );
+        process_packet(&buf[..len], &src, &self.aggregator_handle, &self.rewrite);
     }
 }
 
@@ -541,7 +544,7 @@ async fn process_loop(
     rx: &mut tokio::sync::mpsc::Receiver<Packet>,
     cancel: &tokio_util::sync::CancellationToken,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rewrite: &MetricRewrite,
     pool: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
     loop {
@@ -549,7 +552,7 @@ async fn process_loop(
             packet = rx.recv() => {
                 match packet {
                     Some(packet) => {
-                        process_packet(packet.data(), &packet.source, aggregator, namespace);
+                        process_packet(packet.data(), &packet.source, aggregator, rewrite);
                         if packet.is_pooled() {
                             let _ = pool.send(packet.buf);
                         }
@@ -559,7 +562,7 @@ async fn process_loop(
             }
             _ = cancel.cancelled() => {
                 while let Ok(packet) = rx.try_recv() {
-                    process_packet(packet.data(), &packet.source, aggregator, namespace);
+                    process_packet(packet.data(), &packet.source, aggregator, rewrite);
                     if packet.is_pooled() {
                         let _ = pool.send(packet.buf);
                     }
@@ -575,7 +578,7 @@ fn process_packet(
     buf: &[u8],
     src: &MessageSource,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rewrite: &MetricRewrite,
 ) {
     if buf.is_empty() {
         debug!("Received empty buffer from {}, skipping", src);
@@ -603,13 +606,33 @@ fn process_packet(
         .filter(|m| !m.is_empty())
         .count();
     trace!("Packet contains {} metric strings", metric_count_in_packet);
-    insert_metrics(statsd_metric_strings.into_iter(), aggregator, namespace);
+    insert_metrics(statsd_metric_strings.into_iter(), aggregator, rewrite);
 }
 
-fn prepend_namespace(namespace: &str, metric: &mut Metric) {
-    let new_name = format!("{}.{}", namespace, metric.name);
-    metric.name = ustr::Ustr::from(&new_name);
-    metric.id = id(metric.name, &metric.tags, metric.timestamp);
+/// Changes applied to each incoming metric before it reaches the aggregator.
+#[derive(Debug, Default)]
+struct MetricRewrite {
+    namespace: Option<String>,
+    drop_tag_keys: DropTagKeys,
+}
+
+impl MetricRewrite {
+    fn apply(&self, metric: &mut Metric) {
+        let mut changed = false;
+        if let Some(ns) = &self.namespace {
+            metric.name = ustr::Ustr::from(&format!("{}.{}", ns, metric.name));
+            changed = true;
+        }
+        if !self.drop_tag_keys.is_empty()
+            && let Some(tags) = metric.tags.as_mut()
+        {
+            changed |= tags.remove_keys(&self.drop_tag_keys);
+        }
+        // The aggregator matches on the stored id, so it must follow the name and tags.
+        if changed {
+            metric.id = id(metric.name, &metric.tags, metric.timestamp);
+        }
+    }
 }
 
 /// Kinds of DogStatsD message that this server receives but does not support.
@@ -697,8 +720,8 @@ fn log_dropped(kind: Dropped, m: &str) {
     }
 }
 
-/// Parses metric strings, applies optional namespace, and sends them to the aggregator.
-fn insert_metrics<'a, I>(msg: I, aggregator: &AggregatorHandle, namespace: Option<&str>)
+/// Parses metric strings, applies the rewrite, and sends them to the aggregator.
+fn insert_metrics<'a, I>(msg: I, aggregator: &AggregatorHandle, rewrite: &MetricRewrite)
 where
     I: Iterator<Item = &'a str>,
 {
@@ -724,9 +747,7 @@ where
             }
         })
         .map(|mut metric| {
-            if let Some(ns) = namespace {
-                prepend_namespace(ns, &mut metric);
-            }
+            rewrite.apply(&mut metric);
             metric
         })
         .collect();
@@ -877,7 +898,7 @@ async fn spin_named_pipe(
     queue: QueueEnds,
     cancel_token: &tokio_util::sync::CancellationToken,
     aggregator: &AggregatorHandle,
-    namespace: Option<&str>,
+    rewrite: &MetricRewrite,
     buf_size: usize,
     queue_size: usize,
 ) {
@@ -930,7 +951,7 @@ async fn spin_named_pipe(
 
     tokio::join!(
         supervise,
-        process_loop(&mut rx, &stop, aggregator, namespace, pool_tx)
+        process_loop(&mut rx, &stop, aggregator, rewrite, pool_tx)
     );
 }
 
@@ -1266,7 +1287,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
                 payload.as_bytes().to_vec(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0),
             )),
-            metric_namespace: None,
+            rewrite: MetricRewrite::default(),
             buf_size: custom_buf_size,
             queue_size: DEFAULT_QUEUE_SIZE,
         };
@@ -1292,6 +1313,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
             host: "127.0.0.1".to_string(),
             port: 0,
             metric_namespace: None,
+            drop_tag_keys: Vec::new(),
             #[cfg(all(windows, feature = "windows-pipes"))]
             windows_pipe_name: None,
             so_rcvbuf: None,
@@ -1326,7 +1348,10 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
                 statsd_string.as_bytes().to_vec(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(111, 112, 113, 114)), 0),
             )),
-            metric_namespace,
+            rewrite: MetricRewrite {
+                namespace: metric_namespace,
+                drop_tag_keys: DropTagKeys::default(),
+            },
             buf_size: DEFAULT_BUFFER_SIZE,
             queue_size: DEFAULT_QUEUE_SIZE,
         };
@@ -1353,7 +1378,7 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
         let invalid_bytes: &[u8] = &[0xFF, 0xFE, b':', b'1', b'|', b'c'];
         let src =
             MessageSource::Network(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0));
-        process_packet(invalid_bytes, &src, &handle, None);
+        process_packet(invalid_bytes, &src, &handle, &MetricRewrite::default());
 
         assert!(logs_contain("Received non-UTF-8 packet"));
 
@@ -1364,5 +1389,59 @@ single_machine_performance.rouster.metrics_max_timestamp_latency:1376.90870216|d
 
         handle.shutdown().expect("Failed to shutdown");
         service_task.await.expect("Service task failed");
+    }
+
+    async fn flush_with_drop_keys(
+        aggregator_tags: &str,
+        drop_tag_keys: &[&str],
+        payload: &str,
+    ) -> crate::aggregator::FlushResponse {
+        let tags = crate::metric::SortedTags::parse(aggregator_tags).expect("bad tags");
+        let (service, handle) =
+            AggregatorService::new(tags, 1_024).expect("aggregator service creation failed");
+        let service_task = tokio::spawn(service.run());
+        let rewrite = MetricRewrite {
+            namespace: None,
+            drop_tag_keys: DropTagKeys::new(drop_tag_keys),
+        };
+        insert_metrics(payload.split('\n'), &handle, &rewrite);
+        let response = handle.flush().await.expect("Failed to flush");
+        handle.shutdown().expect("Failed to shutdown");
+        service_task.await.expect("Service task failed");
+        response
+    }
+
+    #[tokio::test]
+    async fn test_drop_tag_keys_merges_spoofed_and_clean_metrics() {
+        let response = flush_with_drop_keys(
+            "website_id:ours",
+            &["website_id"],
+            "site.hits:3|c|#Website_ID:theirs,route:a|T1656581409\n\
+             site.hits:7|c|#route:a|T1656581409\n\
+             site.hits:1|c|#website_id,route:a|T1656581409",
+        )
+        .await;
+        let series: Vec<_> = response.series.iter().flat_map(|s| &s.series).collect();
+        assert_eq!(series.len(), 1, "expected one context: {series:?}");
+        assert_eq!(series[0].tags, vec!["route:a", "website_id:ours"]);
+        assert_eq!(series[0].points[0].value, 11.0);
+    }
+
+    #[tokio::test]
+    async fn test_drop_tag_keys_applies_to_distributions() {
+        let response = flush_with_drop_keys(
+            "website_id:ours",
+            &["website_id"],
+            "d:1|d|#website_id:theirs",
+        )
+        .await;
+        let sketches: Vec<_> = response
+            .distributions
+            .iter()
+            .flat_map(|d| d.sketches())
+            .collect();
+        assert_eq!(sketches.len(), 1);
+        let tags: Vec<String> = sketches[0].tags().iter().map(ToString::to_string).collect();
+        assert_eq!(tags, vec!["website_id:ours"]);
     }
 }
