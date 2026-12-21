@@ -40,11 +40,10 @@ pub struct DogStatsDConfig {
     pub port: u16,
     /// Optional namespace to prepend to all metric names (e.g., "myapp")
     pub metric_namespace: Option<String>,
-    /// Tag keys to drop from incoming metrics before aggregation. Keys match after
-    /// intake-style normalization of the whole tag ([`crate::metric::normalize_tag_key`]).
+    /// Tag keys to drop from incoming metrics before aggregation. Keys match after the
+    /// whole tag is normalized as the Agent does ([`crate::metric::normalize_tag_key`]).
     /// The aggregator's own tags for the same key, if any, are still attached at flush.
-    /// Metrics inserted directly into the aggregator are not affected. Lowercasing uses
-    /// Rust's `to_lowercase`, which may differ from the Go Agent for rare characters.
+    /// Metrics inserted directly into the aggregator are not affected.
     pub drop_tag_keys: Vec<String>,
     /// Optional Windows named pipe name. (e.g., "\\\\.\\pipe\\my_pipe").
     #[cfg(all(windows, feature = "windows-pipes"))]
