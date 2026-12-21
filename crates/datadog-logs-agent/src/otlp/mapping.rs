@@ -358,10 +358,7 @@ fn transform(
         }
     }
 
-    let scope_name = attrs
-        .get(OTEL_SCOPE_NAME)
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let scope_name = scope.map_or("", |s| s.name.as_str());
     let ddsource = base.source_for(scope_name);
     // Intake's agent-json parser drops every root key except the typed fields, but extracts the attributes of a JSON message
     // Intake normalizes a `status` only when it's inside the message

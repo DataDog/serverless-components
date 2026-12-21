@@ -27,6 +27,9 @@ fn azure_log_base_fields(
 ) -> BaseFields {
     let non_empty = |name: &str| env(name).filter(|v| !v.is_empty());
     let service = non_empty("DD_SERVICE").or_else(|| non_empty("WEBSITE_SITE_NAME"));
+    // DD_TAGS overrides the env, version and service tags. The other tags set here win over DD_TAGS.
+    let dd_tags = non_empty("DD_TAGS").map(|tags| config::Tags::from_env_string(&tags));
+    let dd_tag = |key: &str| dd_tags.as_ref().and_then(|tags| tags.tags().get(key).cloned());
 
     let mut tags: Vec<String> = aas_tags
         .iter()
@@ -34,9 +37,9 @@ fn azure_log_base_fields(
         .map(|(key, value)| format!("{key}:{value}"))
         .collect();
     for (tag, value) in [
-        ("env", non_empty("DD_ENV")),
-        ("version", non_empty("DD_VERSION")),
-        ("service", service.clone()),
+        ("env", dd_tag("env").or_else(|| non_empty("DD_ENV"))),
+        ("version", dd_tag("version").or_else(|| non_empty("DD_VERSION"))),
+        ("service", dd_tag("service").or_else(|| service.clone())),
         ("region", non_empty(azure_app_services::REGION_NAME)),
         ("plan_tier", non_empty(azure_app_services::WEBSITE_SKU)),
         (
@@ -49,8 +52,7 @@ fn azure_log_base_fields(
             tags.push(format!("{tag}:{value}"));
         }
     }
-    if let Some(dd_tags) = non_empty("DD_TAGS") {
-        let dd_tags = config::Tags::from_env_string(&dd_tags);
+    if let Some(dd_tags) = &dd_tags {
         let mut extra: Vec<_> = dd_tags.tags().iter().collect();
         extra.sort();
         for (key, value) in extra {
@@ -151,18 +153,22 @@ mod azure_log_base_fields_tests {
                 tags: Some("service:site,_dd.origin:azurefunction"),
             },
             Case {
-                name: "DD_TAGS adds tags, keys already set win, invalid entries are dropped",
+                name: "DD_TAGS overrides env, version and service tags, the other base tags win, invalid entries are dropped",
                 aas_tags: &[("aas.site.name", "app")],
                 env: &[
                     ("DD_ENV", "prod"),
+                    ("REGION_NAME", "eastus"),
                     (
                         "DD_TAGS",
-                        "team:x env:dev aas.site.name:other _dd.origin:other, alpha:y, bad:a:b nocolon",
+                        "team:x env:dev version:9 service:svc2 region:other aas.site.name:other _dd.origin:other, alpha:y, bad:a:b nocolon",
                     ),
                 ],
                 service: None,
                 app_source: None,
-                tags: Some("aas.site.name:app,env:prod,_dd.origin:azurefunction,alpha:y,team:x"),
+                tags: Some(
+                    "aas.site.name:app,env:dev,version:9,service:svc2,region:eastus,\
+                     _dd.origin:azurefunction,alpha:y,team:x",
+                ),
             },
             Case {
                 name: "nothing set, so only the origin tag",
