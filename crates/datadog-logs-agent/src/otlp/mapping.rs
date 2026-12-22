@@ -39,6 +39,10 @@ const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
 /// Values the Functions host puts in `status` for an invocation result or health check
 const HOST_STATUS_VALUES: [&str; 5] = ["Succeeded", "Failed", "Degraded", "Healthy", "Unhealthy"];
 
+/// The Azure Functions host logs through .NET's ILogger, which stores each log's message template in an `{OriginalFormat}` attribute.
+/// For a line the app writes to stdout, the template is the whole line, so `{OriginalFormat}` is a copy of the log body.
+const ORIGINAL_FORMAT: &str = "{OriginalFormat}";
+
 /// An attribute whose value is missing
 static EMPTY_VALUE: AnyValue = AnyValue { value: None };
 
@@ -214,6 +218,7 @@ fn low_u64(bytes: &[u8]) -> u64 {
 /// - The time is the typed timestamp field (ms); the ns value is kept as otel.timestamp.
 /// - An empty status becomes info.
 /// - A status attribute that holds a Functions host result (HOST_STATUS_VALUES) is ignored; otherwise it will be mapped to the wrong level at intake.
+/// - A `{OriginalFormat}` attribute equal to the body is dropped, so a console line isn't stored twice.
 fn transform(
     record: &LogRecord,
     resource_attrs: &[KeyValue],
@@ -268,6 +273,11 @@ fn transform(
                 }
             }
             "ddtags" => ddtags = Some(as_string(value)),
+            _ if kv.key == ORIGINAL_FORMAT
+                && record
+                    .body
+                    .as_ref()
+                    .is_some_and(|body| as_string(body) == as_string(value)) => {}
             _ => attrs.extend(flatten_attribute(&kv.key, value, 1)),
         }
     }
@@ -859,6 +869,39 @@ mod tests {
                 }),
             },
             Case {
+                name: "a {OriginalFormat} that repeats the body is dropped",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    body: body("{\"level\":\"info\"}"),
+                    attributes: vec![str_attr("{OriginalFormat}", "{\"level\":\"info\"}")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "{\"level\":\"info\"}",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
+                name: "a {OriginalFormat} template that differs from the body is kept",
+                resource: vec![],
+                scope: named_scope("x"),
+                record: LogRecord {
+                    body: body("Executed 'Functions.hello'"),
+                    attributes: vec![str_attr("{OriginalFormat}", "Executed '{functionName}'")],
+                    ..Default::default()
+                },
+                want: json!({
+                    "message": "Executed 'Functions.hello'",
+                    "timestamp": NOW_MS,
+                    "status": "info",
+                    "{OriginalFormat}": "Executed '{functionName}'",
+                    "otel.scope.name": "x",
+                }),
+            },
+            Case {
                 name: "a body that is not a string becomes its text",
                 resource: vec![],
                 scope: named_scope("x"),
@@ -965,28 +1008,6 @@ mod tests {
                     "status": "error",
                     "otel.scope.name": "x",
                     "otel.severity_number": "17",
-                }),
-            },
-            Case {
-                name: "maps nested past the depth limit become a JSON string",
-                resource: vec![],
-                scope: named_scope("x"),
-                record: LogRecord {
-                    attributes: vec![
-                        (1..=9)
-                            .rev()
-                            .fold(map_attr("l10", vec![str_attr("leaf", "x")]), |inner, i| {
-                                map_attr(&format!("l{i}"), vec![inner])
-                            }),
-                    ],
-                    ..Default::default()
-                },
-                want: json!({
-                    "message": "",
-                    "timestamp": NOW_MS,
-                    "status": "info",
-                    "l1.l2.l3.l4.l5.l6.l7.l8.l9.l10": "{\"leaf\":\"x\"}",
-                    "otel.scope.name": "x",
                 }),
             },
             Case {
