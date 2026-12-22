@@ -130,9 +130,15 @@ pub async fn main() {
     let https_proxy = env::var("DD_PROXY_HTTPS")
         .or_else(|_| env::var("HTTPS_PROXY"))
         .ok();
-    let dd_logs_enabled = env::var("DD_LOGS_ENABLED")
-        .map(|val| val.to_lowercase() == "true")
-        .unwrap_or(false);
+    let otlp_endpoint = env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+    let dd_logs_enabled = decide_logs_enabled(
+        &env_type,
+        env::var("DD_LOGS_ENABLED").ok().as_deref(),
+        env::var("AzureFunctionsJobHost__telemetryMode")
+            .ok()
+            .as_deref(),
+        otlp_endpoint.as_deref(),
+    );
     let dd_logs_port: u16 = env::var("DD_LOGS_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
@@ -322,7 +328,7 @@ pub async fn main() {
             debug!("Starting log agent");
             let listener = decide_logs_listener(
                 &env_type,
-                env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
+                otlp_endpoint.as_deref(),
                 dd_logs_port,
                 azure_logs::azure_log_base_fields_from_env,
             );
@@ -654,6 +660,25 @@ fn decide_metrics_components(
     }
 }
 
+/// Whether to start the log agent. A set DD_LOGS_ENABLED wins. When it is unset, the log agent starts by default
+/// on Azure Functions with an OTLP endpoint that the OTLP logs server can serve. The mode can also be set
+/// in host.json, which the agent does not read, so only a mode set to something other than OpenTelemetry
+/// turns the default off.
+fn decide_logs_enabled(
+    env_type: &EnvironmentType,
+    dd_logs_enabled: Option<&str>,
+    telemetry_mode: Option<&str>,
+    otlp_endpoint: Option<&str>,
+) -> bool {
+    if let Some(value) = dd_logs_enabled {
+        return value.eq_ignore_ascii_case("true");
+    }
+    let other_mode = telemetry_mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("OpenTelemetry"));
+    *env_type == EnvironmentType::AzureFunction
+        && !other_mode
+        && otlp_endpoint.is_some_and(|endpoint| local_otlp_port(endpoint).is_ok())
+}
+
 /// Chooses the server that feeds the log agent: on Azure Functions the OTLP server, on the port of
 /// OTEL_EXPORTER_OTLP_ENDPOINT, elsewhere the HTTP intake.
 fn decide_logs_listener(
@@ -750,6 +775,125 @@ mod otlp_port_tests {
                 },
             );
             assert_eq!(actual, expected, "{env_type:?}, endpoint {endpoint:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod logs_enabled_tests {
+    use super::{EnvironmentType, decide_logs_enabled};
+
+    struct Case {
+        name: &'static str,
+        env_type: EnvironmentType,
+        dd_logs_enabled: Option<&'static str>,
+        telemetry_mode: Option<&'static str>,
+        otlp_endpoint: Option<&'static str>,
+        expected: bool,
+    }
+
+    #[test]
+    fn test_decide_logs_enabled() {
+        use EnvironmentType::{AzureFunction, AzureSpringApp, CloudFunction};
+        let case =
+            |name, env_type, dd_logs_enabled, telemetry_mode, otlp_endpoint, expected| Case {
+                name,
+                env_type,
+                dd_logs_enabled,
+                telemetry_mode,
+                otlp_endpoint,
+                expected,
+            };
+        let cases = [
+            case(
+                "unset, OpenTelemetry mode, local endpoint",
+                AzureFunction,
+                None,
+                Some("OpenTelemetry"),
+                Some("http://127.0.0.1:4317"),
+                true,
+            ),
+            case(
+                "the mode is case-insensitive",
+                AzureFunction,
+                None,
+                Some("opentelemetry"),
+                Some("http://localhost:4317"),
+                true,
+            ),
+            case(
+                "unset, another mode",
+                AzureFunction,
+                None,
+                Some("ApplicationInsights"),
+                Some("http://127.0.0.1:4317"),
+                false,
+            ),
+            case(
+                "unset, no mode setting (it may be in host.json)",
+                AzureFunction,
+                None,
+                None,
+                Some("http://127.0.0.1:4317"),
+                true,
+            ),
+            case(
+                "unset, no endpoint",
+                AzureFunction,
+                None,
+                Some("OpenTelemetry"),
+                None,
+                false,
+            ),
+            case(
+                "unset, remote endpoint",
+                AzureFunction,
+                None,
+                Some("OpenTelemetry"),
+                Some("http://collector:4317"),
+                false,
+            ),
+            case(
+                "unset, Spring Apps",
+                AzureSpringApp,
+                None,
+                Some("OpenTelemetry"),
+                Some("http://127.0.0.1:4317"),
+                false,
+            ),
+            case(
+                "true turns it on in any environment",
+                CloudFunction,
+                Some("TRUE"),
+                None,
+                None,
+                true,
+            ),
+            case(
+                "false turns it off",
+                AzureFunction,
+                Some("false"),
+                Some("OpenTelemetry"),
+                Some("http://127.0.0.1:4317"),
+                false,
+            ),
+            case(
+                "an empty value is a set value, so it is off",
+                AzureFunction,
+                Some(""),
+                Some("OpenTelemetry"),
+                Some("http://127.0.0.1:4317"),
+                false,
+            ),
+        ];
+        for case in cases {
+            let actual = decide_logs_enabled(
+                &case.env_type,
+                case.dd_logs_enabled,
+                case.telemetry_mode,
+                case.otlp_endpoint,
+            );
+            assert_eq!(actual, case.expected, "{}", case.name);
         }
     }
 }
