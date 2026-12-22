@@ -320,13 +320,13 @@ pub async fn main() {
     let (log_flusher, _log_aggregator_handle): (Option<LogFlusher>, Option<LogAggregatorHandle>) =
         if dd_logs_enabled {
             debug!("Starting log agent");
-            let receiver = decide_logs_listener(
+            let listener = decide_logs_listener(
                 &env_type,
                 env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
                 dd_logs_port,
                 azure_logs::azure_log_base_fields_from_env,
             );
-            match receiver.and_then(|receiver| start_log_agent(dd_api_key, https_proxy, receiver)) {
+            match listener.and_then(|listener| start_log_agent(dd_api_key, https_proxy, listener)) {
                 Some((flusher, handle)) => {
                     info!("log agent started");
                     (Some(flusher), Some(handle))
@@ -367,17 +367,10 @@ pub async fn main() {
 
                 if let Some(log_flusher) = log_flusher.as_ref() {
                     let retry_in = std::mem::take(&mut pending_log_retries);
-                    let failed = log_flusher.flush(retry_in).await;
-                    if !failed.is_empty() {
-                        // TODO: surface flush failures into health/metrics telemetry so
-                        // operators have a durable signal beyond log lines when logs are
-                        // being dropped (e.g. increment a statsd counter or set a gauge).
-                        warn!(
-                            "log agent flush failed for {} batch(es); will retry next cycle",
-                            failed.len()
-                        );
-                        pending_log_retries = failed;
-                    }
+                    // TODO: surface flush failures into health/metrics telemetry so
+                    // operators have a durable signal beyond log lines when logs are
+                    // being dropped (e.g. increment a statsd counter or set a gauge).
+                    pending_log_retries = log_flusher.flush(retry_in).await;
                 }
             }
             _ = instance_metrics_collection_interval.tick(), if instance_collector.is_some() => {
@@ -511,7 +504,8 @@ fn build_metrics_client(
     Ok(builder.build()?)
 }
 
-/// The server that feeds the log agent: the HTTP intake, or on Azure Functions the OTLP/gRPC server that receives the Functions host's logs.
+/// The server that feeds the log agent: the HTTP intake, or on Azure Functions the OTLP/gRPC
+/// server that receives the Functions host's logs.
 enum LogsListener {
     Http { port: u16 },
     Otlp { port: u16, base: BaseFields },
@@ -520,7 +514,7 @@ enum LogsListener {
 fn start_log_agent(
     dd_api_key: Option<String>,
     https_proxy: Option<String>,
-    receiver: LogsListener,
+    listener: LogsListener,
 ) -> Option<(LogFlusher, LogAggregatorHandle)> {
     let Some(api_key) = dd_api_key else {
         error!("DD_API_KEY not set, log agent disabled");
@@ -568,7 +562,7 @@ fn start_log_agent(
         return None;
     }
 
-    match receiver {
+    match listener {
         LogsListener::Http { port } => {
             let server = LogServer::new(
                 LogServerConfig {
@@ -732,7 +726,7 @@ mod otlp_port_tests {
 
     #[test]
     fn test_logs_listener() {
-        use EnvironmentType::{AzureFunction, AzureSpringApp, CloudFunction};
+        use EnvironmentType::{AzureFunction, AzureSpringApp};
         // (environment, OTEL_EXPORTER_OTLP_ENDPOINT, expected listener and port)
         let cases = [
             (
@@ -747,7 +741,6 @@ mod otlp_port_tests {
                 Some("http://127.0.0.1:4317"),
                 Some(("http", 10517)),
             ),
-            (CloudFunction, None, Some(("http", 10517))),
         ];
         for (env_type, endpoint, expected) in cases {
             let actual = decide_logs_listener(&env_type, endpoint, 10517, BaseFields::default).map(

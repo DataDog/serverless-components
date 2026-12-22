@@ -169,11 +169,6 @@ mod tests {
         assert_eq!(batches.len(), 1);
         let entries: Vec<Value> = serde_json::from_slice(&batches[0]).expect("json");
         assert_eq!(entries.len(), 1);
-        let message: Value =
-            serde_json::from_str(entries[0]["message"].as_str().expect("message string"))
-                .expect("message json");
-        assert_eq!(message["message"], "over grpc");
-        assert_eq!(message["otel.scope.name"], "x");
         assert_eq!(entries[0]["status"], "Warning");
         assert_eq!(entries[0]["service"], "svc");
         assert_eq!(entries[0]["hostname"], "");

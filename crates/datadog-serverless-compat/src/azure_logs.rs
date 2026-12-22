@@ -20,7 +20,7 @@ fn app_source(worker_runtime: &str) -> Option<&'static str> {
     }
 }
 
-/// Builds the tags every Azure Functions log entry gets
+/// Builds the base fields that every Azure Functions log entry gets
 fn azure_log_base_fields(
     aas_tags: &[(&str, &str)],
     env: impl Fn(&str) -> Option<String>,
@@ -29,7 +29,11 @@ fn azure_log_base_fields(
     let service = non_empty("DD_SERVICE").or_else(|| non_empty("WEBSITE_SITE_NAME"));
     // DD_TAGS overrides the env, version and service tags. The other tags set here win over DD_TAGS.
     let dd_tags = non_empty("DD_TAGS").map(|tags| config::Tags::from_env_string(&tags));
-    let dd_tag = |key: &str| dd_tags.as_ref().and_then(|tags| tags.tags().get(key).cloned());
+    let dd_tag = |key: &str| {
+        dd_tags
+            .as_ref()
+            .and_then(|tags| tags.tags().get(key).cloned())
+    };
 
     let mut tags: Vec<String> = aas_tags
         .iter()
@@ -38,7 +42,10 @@ fn azure_log_base_fields(
         .collect();
     for (tag, value) in [
         ("env", dd_tag("env").or_else(|| non_empty("DD_ENV"))),
-        ("version", dd_tag("version").or_else(|| non_empty("DD_VERSION"))),
+        (
+            "version",
+            dd_tag("version").or_else(|| non_empty("DD_VERSION")),
+        ),
         ("service", dd_tag("service").or_else(|| service.clone())),
         ("region", non_empty(azure_app_services::REGION_NAME)),
         ("plan_tier", non_empty(azure_app_services::WEBSITE_SKU)),

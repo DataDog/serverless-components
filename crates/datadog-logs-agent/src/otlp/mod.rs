@@ -8,7 +8,7 @@
 mod mapping;
 mod server;
 
-pub use mapping::{BaseFields, translate};
+pub use mapping::BaseFields;
 pub use server::OtlpLogsServer;
 
 /// Helpers that build OTLP requests in tests.
