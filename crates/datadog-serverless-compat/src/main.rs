@@ -34,6 +34,7 @@ use datadog_fips::reqwest_adapter::create_reqwest_client_builder;
 use datadog_logs_agent::{
     AggregatorHandle as LogAggregatorHandle, AggregatorService as LogAggregatorService,
     Destination as LogDestination, LogFlusher, LogFlusherConfig, LogServer, LogServerConfig,
+    otlp::{BaseFields, OtlpLogsServer},
 };
 use dogstatsd::{
     aggregator::{AggregatorHandle, AggregatorService},
@@ -48,6 +49,8 @@ use dogstatsd::{
 use datadog_metrics_collector::azure_instance::InstanceMetricsCollector;
 use dogstatsd::metric::{EMPTY_TAGS, SortedTags};
 use tokio_util::sync::CancellationToken;
+
+mod azure_logs;
 
 const CPU_METRICS_COLLECTION_INTERVAL_SECS: u64 = 1;
 const DOGSTATSD_FLUSH_INTERVAL: u64 = 10;
@@ -317,7 +320,13 @@ pub async fn main() {
     let (log_flusher, _log_aggregator_handle): (Option<LogFlusher>, Option<LogAggregatorHandle>) =
         if dd_logs_enabled {
             debug!("Starting log agent");
-            match start_log_agent(dd_api_key, https_proxy, dd_logs_port) {
+            let listener = decide_logs_listener(
+                &env_type,
+                env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().as_deref(),
+                dd_logs_port,
+                azure_logs::azure_log_base_fields_from_env,
+            );
+            match listener.and_then(|listener| start_log_agent(dd_api_key, https_proxy, listener)) {
                 Some((flusher, handle)) => {
                     info!("log agent started");
                     (Some(flusher), Some(handle))
@@ -357,19 +366,11 @@ pub async fn main() {
                 }
 
                 if let Some(log_flusher) = log_flusher.as_ref() {
-                    debug!("Flushing log agent");
                     let retry_in = std::mem::take(&mut pending_log_retries);
-                    let failed = log_flusher.flush(retry_in).await;
-                    if !failed.is_empty() {
-                        // TODO: surface flush failures into health/metrics telemetry so
-                        // operators have a durable signal beyond log lines when logs are
-                        // being dropped (e.g. increment a statsd counter or set a gauge).
-                        warn!(
-                            "log agent flush failed for {} batch(es); will retry next cycle",
-                            failed.len()
-                        );
-                        pending_log_retries = failed;
-                    }
+                    // TODO: surface flush failures into health/metrics telemetry so
+                    // operators have a durable signal beyond log lines when logs are
+                    // being dropped (e.g. increment a statsd counter or set a gauge).
+                    pending_log_retries = log_flusher.flush(retry_in).await;
                 }
             }
             _ = instance_metrics_collection_interval.tick(), if instance_collector.is_some() => {
@@ -503,10 +504,17 @@ fn build_metrics_client(
     Ok(builder.build()?)
 }
 
+/// The server that feeds the log agent: the HTTP intake, or on Azure Functions the OTLP/gRPC
+/// server that receives the Functions host's logs.
+enum LogsListener {
+    Http { port: u16 },
+    Otlp { port: u16, base: BaseFields },
+}
+
 fn start_log_agent(
     dd_api_key: Option<String>,
     https_proxy: Option<String>,
-    logs_port: u16,
+    listener: LogsListener,
 ) -> Option<(LogFlusher, LogAggregatorHandle)> {
     let Some(api_key) = dd_api_key else {
         error!("DD_API_KEY not set, log agent disabled");
@@ -554,27 +562,46 @@ fn start_log_agent(
         return None;
     }
 
-    // Start the HTTP intake server so external adapters can POST log entries.
-    let server = LogServer::new(
-        LogServerConfig {
-            host: AGENT_HOST.to_string(),
-            port: logs_port,
+    match listener {
+        LogsListener::Http { port } => {
+            let server = LogServer::new(
+                LogServerConfig {
+                    host: AGENT_HOST.to_string(),
+                    port,
+                },
+                handle.clone(),
+            );
+            // TODO(SVLS-bind-fail-fast): `LogServer::serve` binds the port inside the
+            // spawned task, so any bind failure (e.g. port already in use) is only
+            // logged as an error and silently swallowed — this function still returns
+            // `Some(...)` and the caller logs "log agent started" even though the
+            // server never came up.
+            // Fix: split `LogServer` into a `bind() -> Result<BoundLogServer, io::Error>`
+            // step and a `BoundLogServer::serve()` accept-loop step (both in server.rs).
+            // Make this fn `async`, call `server.bind().await`, return `None` on error,
+            // and only spawn `bound.serve()` after a successful bind. Add tests:
+            // `test_bind_returns_err_when_port_already_in_use` (server.rs) and
+            // `test_start_log_agent_returns_none_when_port_already_in_use` (main.rs).
+            tokio::spawn(server.serve());
+            info!("log server listening on {AGENT_HOST}:{port}");
+        }
+        LogsListener::Otlp { port, base } => match OtlpLogsServer::bind(port, handle.clone(), base)
+        {
+            Ok(server) => {
+                if let Ok(addr) = server.local_addr() {
+                    info!("OTLP logs server listening on {addr}");
+                }
+                tokio::spawn(server.serve());
+            }
+            Err(e) => {
+                error!(
+                    "failed to bind OTLP logs port {port}, log agent disabled: {e}. \
+                    Set a different port in OTEL_EXPORTER_OTLP_ENDPOINT"
+                );
+                return None;
+            }
         },
-        handle.clone(),
-    );
-    // TODO(SVLS-bind-fail-fast): `LogServer::serve` binds the port inside the
-    // spawned task, so any bind failure (e.g. port already in use) is only
-    // logged as an error and silently swallowed — this function still returns
-    // `Some(...)` and the caller logs "log agent started" even though the
-    // server never came up.
-    // Fix: split `LogServer` into a `bind() -> Result<BoundLogServer, io::Error>`
-    // step and a `BoundLogServer::serve()` accept-loop step (both in server.rs).
-    // Make this fn `async`, call `server.bind().await`, return `None` on error,
-    // and only spawn `bound.serve()` after a successful bind. Add tests:
-    // `test_bind_returns_err_when_port_already_in_use` (server.rs) and
-    // `test_start_log_agent_returns_none_when_port_already_in_use` (main.rs).
-    tokio::spawn(server.serve());
-    info!("log server listening on {AGENT_HOST}:{logs_port}");
+    }
 
     let flusher = LogFlusher::new(config, client, handle.clone());
     Some((flusher, handle))
@@ -627,6 +654,106 @@ fn decide_metrics_components(
     }
 }
 
+/// Chooses the server that feeds the log agent: on Azure Functions the OTLP server, on the port of
+/// OTEL_EXPORTER_OTLP_ENDPOINT, elsewhere the HTTP intake.
+fn decide_logs_listener(
+    env_type: &EnvironmentType,
+    otlp_endpoint: Option<&str>,
+    dd_logs_port: u16,
+    base: impl FnOnce() -> BaseFields,
+) -> Option<LogsListener> {
+    if *env_type != EnvironmentType::AzureFunction {
+        return Some(LogsListener::Http { port: dd_logs_port });
+    }
+    let Some(endpoint) = otlp_endpoint else {
+        warn!(
+            "OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure Functions logs will not be forwarded"
+        );
+        return None;
+    };
+    match local_otlp_port(endpoint) {
+        Ok(port) => Some(LogsListener::Otlp { port, base: base() }),
+        Err(reason) => {
+            warn!("OTEL_EXPORTER_OTLP_ENDPOINT cannot be used for the OTLP logs server: {reason}");
+            None
+        }
+    }
+}
+
+/// Chooses the port of the OTLP logs server from the Functions host's OTEL_EXPORTER_OTLP_ENDPOINT.
+fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "endpoint is not a valid URL")?;
+    if url.scheme() != "http" {
+        return Err("endpoint scheme is not http");
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
+        return Err("endpoint host is not 127.0.0.1 or localhost");
+    }
+    match url.port() {
+        Some(port) if port != 0 => Ok(port),
+        _ => Err("endpoint has no port, or port 0 or 80"),
+    }
+}
+
+#[cfg(test)]
+mod otlp_port_tests {
+    use super::{BaseFields, EnvironmentType, LogsListener, decide_logs_listener, local_otlp_port};
+
+    #[test]
+    fn test_local_otlp_port() {
+        let cases: &[(&str, Option<u16>)] = &[
+            ("http://127.0.0.1:4317", Some(4317)),
+            ("http://localhost:4318", Some(4318)),
+            // No port: the host's exporter would use the scheme default, which we cannot serve
+            ("http://127.0.0.1", None),
+            ("http://127.0.0.1:80", None),
+            // Port 0 would bind a random port that nobody knows
+            ("http://127.0.0.1:0", None),
+            ("not a url", None),
+            ("http://collector:4317", None),
+            // The server does not serve TLS
+            ("https://127.0.0.1:4317", None),
+        ];
+
+        for (endpoint, expected) in cases {
+            assert_eq!(
+                local_otlp_port(endpoint).ok(),
+                *expected,
+                "case OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_logs_listener() {
+        use EnvironmentType::{AzureFunction, AzureSpringApp};
+        // (environment, OTEL_EXPORTER_OTLP_ENDPOINT, expected listener and port)
+        let cases = [
+            (
+                AzureFunction,
+                Some("http://127.0.0.1:4317"),
+                Some(("otlp", 4317)),
+            ),
+            (AzureFunction, None, None),
+            (AzureFunction, Some("http://collector:4317"), None),
+            (
+                AzureSpringApp,
+                Some("http://127.0.0.1:4317"),
+                Some(("http", 10517)),
+            ),
+        ];
+        for (env_type, endpoint, expected) in cases {
+            let actual = decide_logs_listener(&env_type, endpoint, 10517, BaseFields::default).map(
+                |listener| match listener {
+                    LogsListener::Http { port } => ("http", port),
+                    LogsListener::Otlp { port, .. } => ("otlp", port),
+                },
+            );
+            assert_eq!(actual, expected, "{env_type:?}, endpoint {endpoint:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod log_agent_integration_tests {
     use datadog_logs_agent::{AggregatorService, IntakeEntry, LogServer, LogServerConfig};
@@ -662,7 +789,7 @@ mod log_agent_integration_tests {
     /// start_log_agent must return None when OPW mode is enabled but the URL is empty.
     #[tokio::test]
     async fn test_opw_empty_url_is_detected() {
-        use super::start_log_agent;
+        use super::{LogsListener, start_log_agent};
         // Enable OPW mode with a deliberately empty URL — the production guard
         // inside start_log_agent must catch this and return None.
         // SAFETY: test-only, single-threaded setup before any spawned tasks.
@@ -670,7 +797,11 @@ mod log_agent_integration_tests {
             std::env::set_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_ENABLED", "true");
             std::env::set_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_URL", "");
         }
-        let result = start_log_agent(Some("test-key".to_string()), None, 0);
+        let result = start_log_agent(
+            Some("test-key".to_string()),
+            None,
+            LogsListener::Http { port: 0 },
+        );
         // SAFETY: test-only cleanup.
         unsafe {
             std::env::remove_var("DD_OBSERVABILITY_PIPELINES_WORKER_LOGS_ENABLED");
