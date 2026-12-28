@@ -595,8 +595,10 @@ fn start_log_agent(
             }
             Err(e) => {
                 error!(
-                    "failed to bind OTLP logs port {port}, log agent disabled: {e}. \
-                    Set a different port in OTEL_EXPORTER_OTLP_ENDPOINT"
+                    "Azure Functions logs will not be forwarded to Datadog: could not listen on \
+                    127.0.0.1:{port} ({e}). Set OTEL_EXPORTER_OTLP_ENDPOINT to \
+                    http://127.0.0.1:<port> with a different port, for example 4327 or 4337. \
+                    On Windows, apps on the same plan need different ports"
                 );
                 return None;
             }
@@ -667,14 +669,22 @@ fn decide_logs_listener(
     }
     let Some(endpoint) = otlp_endpoint else {
         warn!(
-            "OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure Functions logs will not be forwarded"
+            "DD_LOGS_ENABLED is true but OTEL_EXPORTER_OTLP_ENDPOINT is not set, so Azure \
+            Functions logs will not be forwarded to Datadog. Set these app settings: \
+            OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:<port> (for example \
+            http://127.0.0.1:4327) and AzureFunctionsJobHost__telemetryMode=OpenTelemetry"
         );
         return None;
     };
     match local_otlp_port(endpoint) {
         Ok(port) => Some(LogsListener::Otlp { port, base: base() }),
         Err(reason) => {
-            warn!("OTEL_EXPORTER_OTLP_ENDPOINT cannot be used for the OTLP logs server: {reason}");
+            warn!(
+                "Azure Functions logs will not be forwarded to Datadog: \
+                OTEL_EXPORTER_OTLP_ENDPOINT={endpoint:?} cannot be used because {reason}. Expected \
+                http://127.0.0.1:<port> or http://localhost:<port>, with a port other than 0 or \
+                80, for example http://127.0.0.1:4327"
+            );
             None
         }
     }
@@ -682,16 +692,16 @@ fn decide_logs_listener(
 
 /// Chooses the port of the OTLP logs server from the Functions host's OTEL_EXPORTER_OTLP_ENDPOINT.
 fn local_otlp_port(endpoint: &str) -> Result<u16, &'static str> {
-    let url = reqwest::Url::parse(endpoint).map_err(|_| "endpoint is not a valid URL")?;
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "it is not a valid URL")?;
     if url.scheme() != "http" {
-        return Err("endpoint scheme is not http");
+        return Err("its scheme is not http");
     }
     if !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) {
-        return Err("endpoint host is not 127.0.0.1 or localhost");
+        return Err("its host is not 127.0.0.1 or localhost");
     }
     match url.port() {
         Some(port) if port != 0 => Ok(port),
-        _ => Err("endpoint has no port, or port 0 or 80"),
+        _ => Err("it has no port, or port 0 or 80"),
     }
 }
 
