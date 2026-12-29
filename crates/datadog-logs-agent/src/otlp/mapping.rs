@@ -33,7 +33,8 @@ const MAX_FLATTEN_DEPTH: usize = 10;
 const RESERVED_KEYS: [&str; 5] = ["message", "timestamp", "hostname", "service", "status"];
 
 /// Resource attribute prefixes that are not copied onto the entry
-const SKIPPED_RESOURCE_PREFIXES: [&str; 2] = ["service.", "telemetry.sdk."];
+const SKIPPED_RESOURCE_PREFIXES: [&str; 3] =
+    ["service.", "telemetry.sdk.name", "telemetry.sdk.language"];
 
 // Azure Functions-specific
 /// Values the Functions host puts in `status` for an invocation result or health check
@@ -786,7 +787,7 @@ mod tests {
                 }),
             },
             Case {
-                name: "record attributes keep their type, resource attributes are strings; reserved names never replace an otel.* value; service.* and telemetry.sdk.* are skipped",
+                name: "record attributes keep their type, resource attributes are strings; reserved names never replace an otel.* value; service.* and the OTel SDK name and language are skipped",
                 resource: vec![
                     int_attr("count", 3),
                     double_attr("ratio", 2.0),
@@ -794,6 +795,8 @@ mod tests {
                     str_attr("service", "svc"),
                     str_attr("service.name", "func-app"),
                     str_attr("telemetry.sdk.name", "opentelemetry"),
+                    str_attr("telemetry.sdk.language", "dotnet"),
+                    str_attr("telemetry.sdk.version", "1.2.3"),
                 ],
                 scope: named_scope("x"),
                 record: LogRecord {
@@ -818,6 +821,7 @@ mod tests {
                     "otel.timestamp": "1700000000123456789",
                     "ratio": "2",
                     "retries": 3,
+                    "telemetry.sdk.version": "1.2.3",
                 }),
             },
             Case {
