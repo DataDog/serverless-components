@@ -49,6 +49,8 @@ fn azure_log_base_fields(
         ("service", dd_tag("service").or_else(|| service.clone())),
         ("region", non_empty(azure_app_services::REGION_NAME)),
         ("plan_tier", non_empty(azure_app_services::WEBSITE_SKU)),
+        // TODO: add this to libdatadog's azure_app_services.rs and pull it from there
+        ("slot_name", non_empty("WEBSITE_SLOT_NAME")),
         (
             "_dd.serverless_compat_version",
             non_empty("DD_SERVERLESS_COMPAT_VERSION"),
@@ -138,13 +140,14 @@ mod azure_log_base_fields_tests {
                     ("FUNCTIONS_WORKER_RUNTIME", "node"),
                     ("REGION_NAME", "eastus"),
                     ("WEBSITE_SKU", "ElasticPremium"),
+                    ("WEBSITE_SLOT_NAME", "staging"),
                 ],
                 service: Some("svc"),
                 app_source: Some("nodejs"),
                 tags: Some(
                     "aas.resource.id:/subscriptions/s/resourcegroups/rg,aas.site.name:app,\
                      env:prod,version:1.2,service:svc,region:eastus,plan_tier:ElasticPremium,\
-                     _dd.serverless_compat_version:0.9,_dd.origin:azurefunction",
+                     slot_name:staging,_dd.serverless_compat_version:0.9,_dd.origin:azurefunction",
                 ),
             },
             Case {
