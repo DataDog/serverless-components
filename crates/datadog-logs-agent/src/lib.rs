@@ -14,6 +14,7 @@ pub mod errors;
 pub mod flusher;
 pub mod intake_entry;
 pub mod logs_additional_endpoint;
+pub mod otlp;
 
 pub mod server;
 

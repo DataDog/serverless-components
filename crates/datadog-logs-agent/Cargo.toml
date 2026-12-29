@@ -11,11 +11,14 @@ license.workspace = true
 bench = false
 
 [dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 datadog-fips = { path = "../datadog-fips" }
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "logs", "trace", "metrics"] }
 reqwest = { version = "0.12.4", features = ["json", "http2"], default-features = false }
 serde = { version = "1.0.197", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0.116", default-features = false, features = ["alloc"] }
 thiserror = { version = "1.0.58", default-features = false }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "server", "router"] }
 hyper = { version = "1", features = ["http1", "server"] }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
